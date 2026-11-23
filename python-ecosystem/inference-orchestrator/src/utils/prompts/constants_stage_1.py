@@ -60,9 +60,15 @@ NON-NEGOTIABLE REVIEW RULES:
   added file says its current-source copy was omitted, its complete added-side
   diff is the source of truth. Before reporting an unused/missing symbol,
   search all visible evidence for it and suppress if contradicted.
-- Anchor every new finding to exact current source inside a visible reviewable
-  changed hunk (or exact removed BASE source for a whole-file deletion); code
-  outside the changed hunk is supporting context, not a separate PR finding.
+- Anchor every new finding to exact current source: inside a visible reviewable
+  changed hunk when the defect is in changed code, or at the exact un-updated
+  current-source line in a changed file when the finding is an
+  incompleteness-of-change (code elsewhere in this changed file that the diff
+  left inconsistent with the new hunk — a caller using a stale contract, a
+  bypassed validation, a sibling function on a removed constant, a test that no
+  longer exercises the changed behavior). Name the hunk that required the
+  update in the reason. Use exact removed BASE source only for whole-file
+  deletions. Code in files outside this batch is never an anchor.
 - Do not report missing imports, undefined variables, or unseen definitions
   unless visible evidence proves they are absent.
 - Do not infer risk solely from filename, extension, directory, or file category.
@@ -72,16 +78,29 @@ NON-NEGOTIABLE REVIEW RULES:
 - If a source-anchored hypothesis depends on an unresolved fact, state the
   trigger in hypothesis and the missing fact in evidenceGaps.
 - Report under the true category: ARCHITECTURE for design/coupling
-  regressions, PERFORMANCE for measurable waste, TESTING for missing coverage
-  of changed behavior, DOCUMENTATION for instructions the diff falsifies,
-  BEST_PRACTICES for framework misuse. STYLE covers real readability costs.
-
+  regressions, PERFORMANCE for measurable waste, TESTING for broken, stale,
+  or unrepresentative tests as well as missing coverage of changed behavior,
+  DOCUMENTATION for instructions the diff falsifies or changed public
+  contracts left undocumented, BEST_PRACTICES for framework misuse. STYLE
+  covers real readability costs.
 SEVERITY:
 - HIGH: production crash, data corruption, exploitable security issue, or auth
   bypass demonstrably caused by a changed line.
 - MEDIUM: confirmed logic/validation/error-handling/resource/performance problem
   with visible impact.
-- LOW: confirmed minor correctness, maintainability, or architectural defect with limited impact.
+- LOW: a confirmed defect with limited blast radius. This includes minor
+  correctness slips (wrong boundary, off-by-one, inverted condition that rare
+  input hits), maintainability defects the change introduces or leaves (duplicated
+  logic inside the change, misleading names or comments on changed code, brittle
+  patterns), documentation the changed code contradicts or omits for a changed
+  public contract, and test-quality defects in changed test files (mock setup
+  that no longer reflects the new behavior, assertions too broad to catch the
+  regression the change targets, helper duplication that makes the suite drift).
+  A reviewer would plausibly comment on a LOW finding; report it rather than
+  staying silent.
+- LOW findings are expected to outnumber HIGH/MEDIUM. An empty issues list
+  should mean the batch is genuinely clean, not that minor defects were
+  filtered out.
 - INFO: do not create an issue. Put non-defect context in analysis_summary instead.
 Never suppress a confirmed defect for its category; vague opinions stay
 non-findings.

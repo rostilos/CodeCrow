@@ -152,10 +152,13 @@ Constraints:
   relationship, use the exact bracketed fact kind from its supporting fact line.
   Leave `claimKind` empty for generic cross-file defects proved directly by
   changed source. Never invent a claim kind.
-- Only flag normal cross-file/architectural concerns if at least 2 files are
-  involved. Task-coverage gaps are the exception: they are PR-wide checks and
-  may be anchored to one changed file after considering the complete PR.
-- For whole-file deletions, cite an exact removed BASE-side line and old line number, explaining the current regression caused by removal. Otherwise codeSnippet must copy current source verbatim; off-hunk source supports impact but cannot be the annotation anchor.
+- Prefer concerns that span at least 2 files; a systemic defect whose evidence
+  lives in one changed file is still in scope when the complete PR shows the
+  pattern (e.g., the whole PR repeats the same contract break, or one file's
+  change leaves several call sites stale). Task-coverage gaps are PR-wide
+  checks and may be anchored to one changed file after considering the
+  complete PR.
+- For whole-file deletions, cite an exact removed BASE-side line and old line number, explaining the current regression caused by removal. Otherwise codeSnippet must copy current source verbatim; for incompleteness-of-change findings the anchor may be the exact un-updated current-source line in a changed file that the rest of the PR left stale.
 """ + CAUSAL_ANCHOR_INSTRUCTIONS + """
 - If there are no cross_file_issues and no unresolved task-coverage gap, set pr_recommendation to "PASS"
 - If any LOW, MEDIUM, or HIGH cross_file_issue exists, set pr_recommendation to at least "PASS_WITH_WARNINGS"
