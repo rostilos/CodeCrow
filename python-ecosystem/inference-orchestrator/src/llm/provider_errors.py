@@ -5,8 +5,8 @@ import time
 from email.utils import parsedate_to_datetime
 
 
-RATE_LIMIT_MAX_RETRIES = 3
-RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
+RATE_LIMIT_MAX_RETRIES = 8
+RATE_LIMIT_MAX_WAIT_SECONDS = 180.0
 
 
 def is_quota_exhausted(error: Exception) -> bool:
