@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 BRANCH_ANALYSIS_ALLOWED_MCP_TOOLS = frozenset({"getBranchFileContent"})
-BRANCH_ANALYSIS_MAX_OUTPUT_TOKENS = 16_384
+BRANCH_ANALYSIS_MAX_OUTPUT_TOKENS = 131_072
 
 
 async def execute_branch_analysis(

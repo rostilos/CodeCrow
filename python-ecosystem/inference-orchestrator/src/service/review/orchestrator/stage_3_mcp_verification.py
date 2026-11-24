@@ -37,7 +37,7 @@ from service.review.orchestrator.verification_agent import (
 logger = logging.getLogger(__name__)
 
 
-STAGE3_AGENT_MAX_OUTPUT_TOKENS = 16_384
+STAGE3_AGENT_MAX_OUTPUT_TOKENS = 131_072
 
 
 _TERMINAL_FINALIZATION_INSTRUCTION = (

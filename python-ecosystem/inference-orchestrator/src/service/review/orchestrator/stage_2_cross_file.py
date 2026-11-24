@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 
 # Fallback for models without a configured budget or a model-specific default.
-STAGE2_MAX_OUTPUT_TOKENS = 16_384
+STAGE2_MAX_OUTPUT_TOKENS = 131_072
 
 
 class Stage2GenerationError(ValueError):
