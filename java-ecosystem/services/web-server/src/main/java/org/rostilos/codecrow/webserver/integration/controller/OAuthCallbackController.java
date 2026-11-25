@@ -236,7 +236,8 @@ public class OAuthCallbackController {
             }
             Long workspaceId = stateData.workspaceId();
 
-            if (OAuthStateService.GITHUB_INSTALL_START.equals(stateData.purpose())) {
+            if (OAuthStateService.GITHUB_INSTALL_START.equals(stateData.purpose())
+                    || OAuthStateService.GITHUB_INSTALL_NEW.equals(stateData.purpose())) {
                 String redirectUrl = integrationService
                         .beginGitHubAppInstallation(code, state, workspaceId)
                         .installUrl();
