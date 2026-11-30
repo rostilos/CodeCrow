@@ -7,6 +7,7 @@ import org.rostilos.codecrow.core.model.ai.*;
 import org.rostilos.codecrow.core.model.workspace.Workspace;
 import org.rostilos.codecrow.core.persistence.repository.ai.AiConnectionRepository;
 import org.rostilos.codecrow.core.persistence.repository.workspace.WorkspaceRepository;
+import org.rostilos.codecrow.core.util.SsrfSafeUrlValidator;
 import org.rostilos.codecrow.security.oauth.TokenEncryptionService;
 import org.rostilos.codecrow.webserver.ai.dto.request.*;
 import org.springframework.http.MediaType;
@@ -72,6 +73,33 @@ class AIConnectionRoutingTest {
                 .andExpect(jsonPath("$.provider.allow_fallbacks").value(false))
                 .andRespond(withServerError().contentType(MediaType.APPLICATION_JSON).body("{\"error\":\"unavailable\"}"));
         assertThat(service.testAiConnection(1L, 7L).success()).isFalse();
+        server.verify();
+    }
+
+    @Test
+    void explicitResponsesEndpointSendsResponsesPayloadExactlyOnce() throws Exception {
+        var request = request("""
+                {"use_responses_api":false,"reasoning_effort":"low","extra_body":{"temperature":0}}
+                """);
+        request.providerKey = AIProviderKey.OPENAI_COMPATIBLE;
+        request.aiModel = "operator-selected-model";
+        request.baseUrl = "https://api.runware.ai/v1/responses/";
+        try (var validator = mockStatic(SsrfSafeUrlValidator.class)) {
+            var connection = service.createAiConnection(1L, request);
+            when(connections.findByWorkspace_IdAndId(1L, 7L)).thenReturn(Optional.of(connection));
+            server.expect(requestTo("https://api.runware.ai/v1/responses"))
+                .andExpect(header("Authorization", "Bearer test-key"))
+                .andExpect(jsonPath("$.model").value(request.aiModel))
+                .andExpect(jsonPath("$.input").value("ping"))
+                .andExpect(jsonPath("$.reasoning.effort").value("low"))
+                .andExpect(jsonPath("$.store").value(false))
+                .andExpect(jsonPath("$.messages").doesNotExist())
+                .andExpect(jsonPath("$.temperature").doesNotExist())
+                .andExpect(jsonPath("$.use_responses_api").doesNotExist())
+                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+            assertThat(service.testAiConnection(1L, 7L).success()).isTrue();
+            validator.verify(() -> SsrfSafeUrlValidator.validate("https://api.runware.ai/v1/responses"), times(2));
+        }
         server.verify();
     }
 

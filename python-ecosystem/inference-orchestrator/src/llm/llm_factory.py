@@ -79,6 +79,7 @@ OPENAI_COMPATIBLE_CONSTRUCTOR_PARAM_KEYS = {
     "max_retries",
     "request_timeout",
     "timeout",
+    "use_responses_api",
 }
 
 OPENAI_COMPATIBLE_DIRECT_REQUEST_PARAM_KEYS = {
@@ -542,7 +543,10 @@ def _normalize_openai_compatible_base_url(ai_base_url: str) -> str:
     uses `/client/v4/accounts/{account_id}/ai/v1`, while AI Gateway routes can have
     provider-specific path segments after `/v1` such as `/compat` or `/openai`.
     """
-    base_url = _trim_openai_endpoint_suffix(ai_base_url.rstrip("/"))
+    endpoint_url = ai_base_url.strip().rstrip("/")
+    base_url = _trim_openai_endpoint_suffix(endpoint_url)
+    if endpoint_url.endswith("/responses"):
+        return base_url
 
     if _is_cloudflare_base_url(base_url):
         parsed = urlparse(base_url)
@@ -1092,14 +1096,33 @@ class LLMFactory:
             )
             kwargs.update(custom_constructor_kwargs)
             kwargs.update(custom_request_kwargs)
+            configured_responses = openai_compatible_model_kwargs.pop("use_responses_api", None)
+            if configured_responses is not None:
+                kwargs.setdefault("use_responses_api", configured_responses)
+            endpoint_url = ai_base_url.strip().rstrip("/")
+            if endpoint_url.endswith("/responses"):
+                kwargs["use_responses_api"] = True
+            elif endpoint_url.endswith("/chat/completions"):
+                kwargs["use_responses_api"] = False
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
             # The endpoint's protocol controls also apply when configured as compatible.
             hostname = urlparse(base_url).hostname
-            if hostname == "openrouter.ai":
-                chat_model = ChatOpenRouter
-            elif hostname == "api.runware.ai":
+            if hostname == "api.runware.ai":
                 chat_model = ChatRunware
+                if kwargs.get("use_responses_api") is True:
+                    kwargs["store"] = openai_compatible_model_kwargs.pop("store", False)
+                    kwargs["include"] = openai_compatible_model_kwargs.pop("include", ["reasoning.encrypted_content"])
+                    extra_body = kwargs.get("extra_body")
+                    if isinstance(extra_body, dict) and "reasoning_effort" in extra_body:
+                        kwargs.setdefault("reasoning_effort", extra_body["reasoning_effort"])
+                        kwargs["extra_body"] = {
+                            key: value for key, value in extra_body.items() if key != "reasoning_effort"
+                        }
+            elif kwargs.get("use_responses_api") is True:
+                chat_model = ChatOpenAI
+            elif hostname == "openrouter.ai":
+                chat_model = ChatOpenRouter
             elif _is_cloudflare_base_url(base_url):
                 chat_model = ChatCloudflareOpenAI
             else:

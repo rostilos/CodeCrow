@@ -243,15 +243,38 @@ public class AIConnectionService {
     private TestRequest buildOpenAiCompatiblePingRequest(AIConnection connection, String apiKey)
             throws JsonProcessingException {
         validateProviderMetadata(AIProviderKey.OPENAI_COMPATIBLE, connection.getBaseUrl());
-        String baseUrl = normalizeOpenAiCompatibleBaseUrl(connection.getBaseUrl());
+        String endpointUrl = connection.getBaseUrl().strip().replaceAll("/+$", "");
+        String baseUrl = normalizeOpenAiCompatibleBaseUrl(endpointUrl);
         OpenAiCompatibleCustomParameters customParameters = parseOpenAiCompatibleCustomParameters(
                 connection.getCustomParameters());
+        Map<String, Object> body = new LinkedHashMap<>(customParameters.bodyParameters());
+        boolean configuredResponses = Boolean.TRUE.equals(body.remove("use_responses_api"));
+        boolean runware = "api.runware.ai".equalsIgnoreCase(URI.create(baseUrl).getHost());
+        if (runware) {
+            body.remove("temperature");
+        }
+        if (endpointUrl.endsWith("/responses")
+                || (!endpointUrl.endsWith("/chat/completions") && configuredResponses)) {
+            Object effort = body.remove("reasoning_effort");
+            if (effort != null) {
+                body.putIfAbsent("reasoning", Map.of("effort", effort));
+            }
+            body.put("model", connection.getAiModel());
+            body.put("input", "ping");
+            if (runware) {
+                body.putIfAbsent("store", false);
+            }
+            HttpHeaders headers = new HttpHeaders();
+            headers.setBearerAuth(apiKey);
+            customParameters.headers().forEach(headers::set);
+            return jsonPost(baseUrl + "/responses", headers, body);
+        }
         return buildOpenAiChatRequest(
                 baseUrl + "/chat/completions",
                 apiKey,
                 connection.getAiModel(),
                 customParameters.headers(),
-                customParameters.bodyParameters()
+                body
         );
     }
 
@@ -376,6 +399,9 @@ public class AIConnectionService {
 
     private String normalizeOpenAiCompatibleBaseUrl(String aiBaseUrl) {
         String baseUrl = trimOpenAiEndpointSuffix(aiBaseUrl.strip().replaceAll("/+$", ""));
+        if (aiBaseUrl.endsWith("/responses")) {
+            return baseUrl;
+        }
         URI uri = URI.create(baseUrl);
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
         String path = uri.getPath() == null ? "" : uri.getPath();
@@ -506,6 +532,9 @@ public class AIConnectionService {
             bodyParameters.put(key, entry.getValue());
         }
 
+        if (constructorKwargs.containsKey("use_responses_api")) {
+            bodyParameters.put("use_responses_api", constructorKwargs.get("use_responses_api"));
+        }
         bodyParameters.remove("model");
         bodyParameters.remove("messages");
         return new OpenAiCompatibleCustomParameters(headers, bodyParameters);

@@ -6,6 +6,7 @@ from unittest.mock import patch
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain.agents.structured_output import ToolStrategy
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from llm.llm_factory import ChatOpenRouter, ChatRunware, LLMFactory
@@ -17,7 +18,7 @@ def getReviewFileContent(filePath: str) -> str:
     """Read repository source."""
     raise AssertionError('Repository tools must not execute during finalization')
 
-async def exercise(model_type, correction, base_url=None, streaming=False):
+async def exercise(model_type, correction, base_url=None, streaming=False, model_id='deepseek:v4@flash'):
     requests = []
     async def respond(request):
         body = json.loads(request.content)
@@ -25,7 +26,7 @@ async def exercise(model_type, correction, base_url=None, streaming=False):
         if base_url:
             assert str(request.url) == f'{base_url}/chat/completions'
             assert request.headers['authorization'] == 'Bearer offline-test-key'
-            assert body['model'] == 'deepseek:v4@flash'
+            assert body['model'] == model_id
             assert body['max_completion_tokens'] == 512
             assert 'temperature' not in body
             assert body['top_p'] == 0.95
@@ -76,7 +77,7 @@ async def exercise(model_type, correction, base_url=None, streaming=False):
             with patch('llm.ssrf_safe_transport.create_ssrf_safe_http_client', return_value=None), \
                  patch('llm.ssrf_safe_transport.create_ssrf_safe_async_http_client', return_value=http):
                 model = LLMFactory.create_llm(
-                    'deepseek:v4@flash', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                    model_id, 'OPENAI_COMPATIBLE', 'offline-test-key',
                     ai_base_url=base_url, max_tokens=512, temperature=0.0,
                     ai_custom_parameters={'extra_body': {'temperature': 0.5, 'top_p': 0.95}},
                 )
@@ -245,6 +246,76 @@ async def exercise_native_openrouter_routing():
             assert len(requests) == 1, "Provider routing must not add paid retries"
             assert requests[0]["provider"] == routing
 
+async def exercise_runware_responses():
+    from openai import APITimeoutError
+
+    requests = []
+    answer = {'reviews': [{'file': 'a.py', 'analysis_summary': 'checked', 'issues': []}]}
+    async def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert str(request.url) == 'https://api.runware.ai/v1/responses'
+        assert request.headers['authorization'] == 'Bearer offline-test-key'
+        assert body['model'] == 'operator-selected-model'
+        assert body['max_output_tokens'] == 512 and body['store'] is False
+        assert body['include'] == ['reasoning.encrypted_content']
+        assert body['reasoning'] == {'effort': 'high'}
+        assert not {'temperature', 'messages', 'reasoning_effort', 'previous_response_id'}.intersection(body)
+        output = [{
+            'type': 'message', 'id': 'msg_review', 'role': 'assistant', 'status': 'completed',
+            'content': [{'type': 'output_text', 'text': json.dumps(answer), 'annotations': []}],
+        }]
+        if len(requests) == 1:
+            assert body['tools'][0]['name'] == 'getReviewFileContent'
+            assert 'function' not in body['tools'][0]
+            output = [
+                {'type': 'reasoning', 'id': 'rs_test', 'summary': [], 'encrypted_content': 'opaque-reasoning'},
+                {'type': 'function_call', 'id': 'fc_test', 'call_id': 'call_test',
+                 'name': 'getReviewFileContent', 'arguments': '{"filePath":"a.py"}', 'status': 'completed'},
+            ]
+        elif len(requests) == 2:
+            reasoning, call, result = body['input'][1:]
+            assert reasoning['encrypted_content'] == 'opaque-reasoning'
+            assert call['type'] == 'function_call' and call['call_id'] == 'call_test'
+            assert result == {'type': 'function_call_output', 'call_id': 'call_test', 'output': 'source'}
+        elif len(requests) == 3:
+            assert body['text']['format']['type'] == 'json_schema'
+        else:
+            raise httpx.ReadTimeout('Response lost after accepting request', request=request)
+        return httpx.Response(200, json={
+            'id': f'resp_test_{len(requests)}', 'object': 'response', 'created_at': 0,
+            'model': body['model'], 'status': 'completed', 'output': output,
+        })
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with patch('llm.ssrf_safe_transport.create_ssrf_safe_http_client', return_value=None), \
+             patch('llm.ssrf_safe_transport.create_ssrf_safe_async_http_client', return_value=http):
+            model = LLMFactory.create_llm(
+                'operator-selected-model', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                ai_base_url='https://api.runware.ai/v1/responses/', max_tokens=512,
+                ai_custom_parameters={'use_responses_api': False, 'extra_body': {'reasoning_effort': 'high'}},
+            )
+            compatible = LLMFactory.create_llm(
+                'operator-selected-model', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                ai_base_url='https://api.runware.ai/v1',
+                ai_custom_parameters={'use_responses_api': True, 'store': False},
+            )
+            assert compatible.use_responses_api is True and compatible.store is False
+        tools = model.bind_tools([getReviewFileContent])
+        prompt = HumanMessage(content='Review a.py')
+        call = await tools.ainvoke([prompt])
+        assert call.tool_calls[0]['id'] == 'call_test'
+        await tools.ainvoke([prompt, call, ToolMessage(content='source', tool_call_id='call_test')])
+        review = await model.with_structured_output(FileReviewBatchOutput).ainvoke([prompt])
+        assert review.reviews[0].file == 'a.py'
+        try:
+            await model.ainvoke([prompt])
+        except APITimeoutError:
+            pass
+        else:
+            raise AssertionError('Lost Responses API request must surface failure')
+    assert len(requests) == 4, 'A lost Responses API reply must not repeat paid inference'
+
+
 async def main():
     await exercise_native_openrouter_routing()
     await exercise_lost_provider_response()
@@ -256,6 +327,8 @@ async def main():
     await exercise_compatible_recovery()
     for streaming in (False, True):
         await exercise(ChatRunware, 'repository', 'https://api.runware.ai/v1', streaming=streaming)
+    await exercise(ChatRunware, None, 'https://api.runware.ai/v1', model_id='openai:gpt@6-luna')
+    await exercise_runware_responses()
     print('Real SDK terminal tools, normalization, correction and saved-context description passed; 0 network/model calls')
 
 asyncio.run(asyncio.wait_for(main(), timeout=15))
