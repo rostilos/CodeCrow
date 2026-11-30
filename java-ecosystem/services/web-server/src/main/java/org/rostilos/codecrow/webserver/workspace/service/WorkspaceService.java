@@ -1,8 +1,15 @@
 package org.rostilos.codecrow.webserver.workspace.service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.UUID;
 
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.model.project.config.AnalysisLimitsConfig;
@@ -14,9 +21,15 @@ import org.rostilos.codecrow.core.model.user.User;
 import org.rostilos.codecrow.core.persistence.repository.workspace.WorkspaceMemberRepository;
 import org.rostilos.codecrow.core.persistence.repository.workspace.WorkspaceRepository;
 import org.rostilos.codecrow.core.persistence.repository.user.UserRepository;
+import org.rostilos.codecrow.core.service.SiteSettingsProvider;
+import org.rostilos.codecrow.email.config.EmailProperties;
+import org.rostilos.codecrow.email.service.EmailService;
 import org.rostilos.codecrow.webserver.project.service.ProjectService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.web.util.UriComponentsBuilder;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -31,15 +44,24 @@ public class WorkspaceService implements IWorkspaceService {
     private final WorkspaceMemberRepository workspaceMemberRepository;
     private final UserRepository userRepository;
     private final ProjectService projectService;
+    private final EmailService emailService;
+    private final EmailProperties emailProperties;
+    private final SiteSettingsProvider siteSettingsProvider;
 
     public WorkspaceService(WorkspaceRepository workspaceRepository,
             WorkspaceMemberRepository workspaceMemberRepository,
             UserRepository userRepository,
-            ProjectService projectService) {
+            ProjectService projectService,
+            EmailService emailService,
+            EmailProperties emailProperties,
+            SiteSettingsProvider siteSettingsProvider) {
         this.workspaceRepository = workspaceRepository;
         this.workspaceMemberRepository = workspaceMemberRepository;
         this.userRepository = userRepository;
         this.projectService = projectService;
+        this.emailService = emailService;
+        this.emailProperties = emailProperties;
+        this.siteSettingsProvider = siteSettingsProvider;
     }
 
     @Transactional
@@ -118,6 +140,48 @@ public class WorkspaceService implements IWorkspaceService {
     }
 
     @Transactional
+    public void inviteToWorkspaceByEmail(String workspaceSlug, String email, EWorkspaceRole role) {
+        Workspace workspace = getWorkspaceBySlug(workspaceSlug);
+        List<User> matches = userRepository.findTop2ByEmailIgnoreCase(email);
+        if (matches.size() != 1) {
+            throw new IllegalArgumentException("No unique CodeCrow account matches this email address");
+        }
+        User target = matches.get(0);
+        if (workspaceMemberRepository.findByWorkspaceIdAndUserId(workspace.getId(), target.getId()).isPresent()) {
+            throw new IllegalArgumentException("This user is already a workspace member or has an invitation");
+        }
+        if (!emailProperties.isEnabled()) {
+            throw new IllegalArgumentException("Email delivery is disabled on this instance");
+        }
+
+        String recipient = target.getEmail();
+        String token = UUID.randomUUID().toString();
+        String link = UriComponentsBuilder.fromUriString(siteSettingsProvider.getBaseUrlSettings().frontendUrl())
+                .pathSegment("workspace", "invite", workspaceSlug).fragment(token).build().encode().toUriString();
+        WorkspaceMember member = new WorkspaceMember(workspace, target,
+                role == null ? EWorkspaceRole.MEMBER : role, EMembershipStatus.PENDING);
+        member.setInviteToken(hashInviteToken(token, recipient), Instant.now().plus(2, ChronoUnit.DAYS));
+        workspaceMemberRepository.save(member);
+
+        String message = "You have been invited to join " + workspace.getName()
+                + " on CodeCrow. Sign in and accept within 48 hours:\n\n" + link;
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                emailService.sendSimpleEmail(recipient, "CodeCrow workspace invitation", message);
+            }
+        });
+    }
+
+    @Transactional
+    public void revokeInvite(String workspaceSlug, Long memberId) {
+        Workspace workspace = getWorkspaceBySlug(workspaceSlug);
+        if (workspaceMemberRepository.deletePendingInvite(workspace.getId(), memberId) == 0) {
+            throw new IllegalArgumentException("This invitation is no longer pending");
+        }
+    }
+
+    @Transactional
     public void changeWorkspaceRole(Long actorUserId, Long workspaceId, String targetUsername, EWorkspaceRole newRole) {
         User target = userRepository.findByUsername(targetUsername)
                 .orElseThrow(() -> new IllegalArgumentException("User not found"));
@@ -150,19 +214,51 @@ public class WorkspaceService implements IWorkspaceService {
 
     @Transactional
     public WorkspaceMember acceptInvite(Long userId, Long workspaceId) {
-        WorkspaceMember wm = workspaceMemberRepository.findByWorkspaceIdAndUserId(workspaceId, userId)
-                .orElseThrow(() -> new IllegalArgumentException("Invite not found"));
-        if (wm.getStatus() != EMembershipStatus.PENDING) {
-            throw new IllegalArgumentException("No pending invite for this user");
+        return acceptInvite(userId, workspaceId, null);
+    }
+
+    private WorkspaceMember acceptInvite(Long userId, Long workspaceId, String token) {
+        WorkspaceMember member = workspaceMemberRepository.findForInviteAcceptance(workspaceId, userId)
+                .orElseThrow(() -> new IllegalArgumentException("Invite not found for this account"));
+        if (member.getStatus() != EMembershipStatus.PENDING) {
+            throw new IllegalArgumentException("No pending invite for this account");
         }
-        wm.setStatus(EMembershipStatus.ACTIVE);
-        return workspaceMemberRepository.save(wm);
+
+        String recipient = member.getUser().getEmail();
+        String expected = member.getInviteTokenHash();
+        if (expected != null || token != null) {
+            if (expected == null || token == null || token.length() != 36 ||
+                    member.getInviteExpiresAt() == null || !member.getInviteExpiresAt().isAfter(Instant.now()) ||
+                    !MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                            hashInviteToken(token, recipient).getBytes(StandardCharsets.UTF_8))) {
+                throw new IllegalArgumentException("The invitation link is invalid or expired");
+            }
+        }
+
+        member.setInviteToken(null, null);
+        member.setStatus(EMembershipStatus.ACTIVE);
+        return workspaceMemberRepository.save(member);
     }
 
     @Transactional
     public WorkspaceMember acceptInvite(Long userId, String workspaceSlug) {
+        return acceptInvite(userId, workspaceSlug, null);
+    }
+
+    @Transactional
+    public WorkspaceMember acceptInvite(Long userId, String workspaceSlug, String token) {
         Workspace workspace = getWorkspaceBySlug(workspaceSlug);
-        return acceptInvite(userId, workspace.getId());
+        return acceptInvite(userId, workspace.getId(), token);
+    }
+
+    private static String hashInviteToken(String token, String email) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest((token + email).getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /**

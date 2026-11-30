@@ -40,6 +40,25 @@ public class WorkspaceMember {
     @Column(name = "joined_at", nullable = false, updatable = false)
     private Instant joinedAt;
 
+    @Column(name = "invite_token_hash", length = 64)
+    private String inviteTokenHash;
+
+    @Column(name = "invite_expires_at")
+    private Instant inviteExpiresAt;
+
+    public String getInviteTokenHash() {
+        return inviteTokenHash;
+    }
+
+    public Instant getInviteExpiresAt() {
+        return inviteExpiresAt;
+    }
+
+    public void setInviteToken(String tokenHash, Instant expiresAt) {
+        this.inviteTokenHash = tokenHash;
+        this.inviteExpiresAt = expiresAt;
+    }
+
     public WorkspaceMember() {
     }
 

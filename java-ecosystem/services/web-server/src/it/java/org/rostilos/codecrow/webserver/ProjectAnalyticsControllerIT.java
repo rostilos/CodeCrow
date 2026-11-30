@@ -2,7 +2,11 @@ package org.rostilos.codecrow.webserver;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.codeanalysis.*;
+import org.rostilos.codecrow.core.model.pullrequest.PullRequest;
+import org.rostilos.codecrow.core.persistence.repository.branch.BranchRepository;
+import org.rostilos.codecrow.core.persistence.repository.pullrequest.PullRequestRepository;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
 import org.rostilos.codecrow.core.persistence.repository.project.ProjectRepository;
@@ -12,6 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -22,6 +27,9 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
     @Autowired private ProjectRepository projectRepository;
     @Autowired private CodeAnalysisRepository analysisRepository;
     @Autowired private CodeAnalysisService codeAnalysisService;
+
+    @Autowired private BranchRepository branchRepository;
+    @Autowired private PullRequestRepository pullRequestRepository;
 
     private Project project;
     private CodeAnalysis completed;
@@ -127,6 +135,71 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
         unauthenticatedRequest().get(base + "/history/" + partial.getId()).then().statusCode(401);
         authenticatedRequest("reviewer").get("/api/review-history/projects/other/analysis/history?status=PARTIAL")
                 .then().statusCode(200).body("analyses.id", contains(foreign.getId().toString()));
+    }
+
+    @Test
+    void selectorPagesAndSearchesTheProjectIncludingRowsOutsideTheFirstPage() {
+        List<PullRequest> prs = new ArrayList<>();
+        List<Branch> branches = new ArrayList<>();
+        for (long number = 2; number <= 51; number++) {
+            prs.add(pullRequest(project, number, "main", "feature/" + number));
+            Branch branch = new Branch();
+            branch.setProject(project);
+            branch.setBranchName("branch-" + number);
+            branches.add(branch);
+        }
+        pullRequestRepository.saveAll(prs);
+        branchRepository.saveAll(branches);
+        project.setDefaultBranch(branches.get(49));
+        projectRepository.saveAndFlush(project);
+        PullRequest older = pullRequestRepository.saveAndFlush(
+                pullRequest(project, 1L, "old-target", "old/%_Source"));
+        PullRequest foreign = pullRequestRepository.saveAndFlush(
+                pullRequest(createProject("foreign"), 1L, "foreign-only", "old/%_Source"));
+        String selector = "/api/review-history/project/mixed/pull-requests";
+
+        completed.setAnalysisResult(AnalysisResult.FAILED);
+        analysisRepository.saveAndFlush(completed);
+        partial.setAnalysisResult(AnalysisResult.PASSED);
+        analysisRepository.saveAndFlush(partial);
+
+        authenticatedRequest("reviewer").queryParam("pageSize", 50).get(selector).then()
+                .statusCode(200).body("content", hasSize(50)).body("totalPages", equalTo(2))
+                .body("content[0].prNumber", equalTo(51)).body("content[49].prNumber", equalTo(2))
+                .body("content.find { it.prNumber == 42 }.analysisResult", equalTo("FAILED"));
+        authenticatedRequest("reviewer").queryParam("pageSize", 50).queryParam("page", 2)
+                .get(selector).then().statusCode(200).body("content.prNumber", contains(1));
+        authenticatedRequest("reviewer").queryParam("search", " %_SOURCE ").get(selector).then()
+                .statusCode(200).body("content.id", contains(older.getId().intValue()));
+        authenticatedRequest("reviewer").queryParam("search", "#51").get(selector).then()
+                .statusCode(200).body("content.prNumber", contains(51));
+        authenticatedRequest("reviewer").queryParam("prNumber", 1).get(selector).then()
+                .statusCode(200).body("content.id", contains(older.getId().intValue()));
+        authenticatedRequest("reviewer").queryParam("prId", foreign.getId()).get(selector).then()
+                .statusCode(200).body("content", empty());
+
+        String branchSelector = selector + "/branch-options";
+        authenticatedRequest("reviewer").get(branchSelector).then().statusCode(200)
+                .body("content", hasSize(50)).body("hasNext", equalTo(true))
+                .body("content[0].name", equalTo("branch-51"));
+        authenticatedRequest("reviewer").queryParam("page", 2).get(branchSelector).then().statusCode(200)
+                .body("content.name", contains("main", "old-target")).body("hasNext", equalTo(false))
+                .body("content[0].analysisResult", equalTo("FAILED"));
+        authenticatedRequest("reviewer").queryParam("search", "OLD-TA").get(branchSelector).then()
+                .statusCode(200).body("content.name", contains("old-target"));
+        createTestUser("outsider", "outsider@example.com", "password123");
+        authenticatedRequest("outsider").get(branchSelector).then().statusCode(403);
+        authenticatedRequest("outsider").get(selector).then().statusCode(403);
+    }
+
+    private PullRequest pullRequest(Project owner, Long number, String target, String source) {
+        PullRequest pullRequest = new PullRequest();
+        pullRequest.setProject(owner);
+        pullRequest.setPrNumber(number);
+        pullRequest.setTargetBranchName(target);
+        pullRequest.setSourceBranchName(source);
+        pullRequest.setCommitHash(String.format("%040d", number));
+        return pullRequest;
     }
 
     private Project createProject(String namespace) {

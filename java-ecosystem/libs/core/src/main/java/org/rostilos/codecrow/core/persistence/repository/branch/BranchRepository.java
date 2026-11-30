@@ -2,6 +2,8 @@ package org.rostilos.codecrow.core.persistence.repository.branch;
 
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.branch.BranchHealthStatus;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Slice;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -18,6 +20,18 @@ public interface BranchRepository extends JpaRepository<Branch, Long> {
     Optional<Branch> findByProjectIdAndCommitHash(Long projectId, String commitHash);
 
     List<Branch> findByProjectId(Long projectId);
+
+    @Query(value = """
+            SELECT name FROM (
+                SELECT branch_name AS name FROM branch WHERE project_id = :projectId
+                UNION
+                SELECT COALESCE(target_branch_name, 'unknown') AS name
+                FROM pull_request WHERE project_id = :projectId
+            ) branches
+            WHERE strpos(lower(name), :search) > 0 OR :search = ''
+            ORDER BY CASE WHEN name = :defaultBranch THEN 0 ELSE 1 END, name
+            """, nativeQuery = true)
+    Slice<String> searchProjectBranchNames(Long projectId, String search, String defaultBranch, Pageable pageable);
 
     Optional<Branch> findFirstByProjectIdOrderByIdAsc(Long projectId);
 

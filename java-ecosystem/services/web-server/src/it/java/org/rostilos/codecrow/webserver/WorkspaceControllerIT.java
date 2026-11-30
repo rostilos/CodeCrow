@@ -3,15 +3,70 @@ package org.rostilos.codecrow.webserver;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.rostilos.codecrow.email.service.EmailService;
+import org.rostilos.codecrow.webserver.admin.config.DynamicEmailProperties;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
+
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static io.restassured.RestAssured.given;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.*;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
 
 /**
  * Integration tests for WorkspaceController.
  * Tests workspace CRUD, member management, invitations, and deletion scheduling.
  */
 class WorkspaceControllerIT extends BaseWebServerIT {
+
+    @MockBean private EmailService emailService;
+    @SpyBean private DynamicEmailProperties emailProperties;
+
+    @Test
+    void emailInviteRequiresTheRecipientAndTheMailboxLinkBeforeGrantingAccess() {
+        doReturn(true).when(emailProperties).isEnabled();
+        createTestUser("invite-owner", "invite-owner@example.com", "password123");
+        createTestUser("email-recipient", "Email-Recipient@example.com", "password123");
+        createTestUser("wrong-account", "wrong-account@example.com", "password123");
+        authenticatedRequest("invite-owner").body(Map.of("slug", "invite-test", "name", "Invite test"))
+                .post("/api/workspace/create").then().statusCode(201);
+
+        String workspace = "/api/workspace/invite-test";
+        Map<String, String> invite = Map.of("email", "email-recipient@example.com", "role", "REVIEWER");
+        authenticatedRequest("wrong-account").body(invite).post(workspace + "/invite").then().statusCode(403);
+        authenticatedRequest("invite-owner").body(invite).post(workspace + "/invite").then().statusCode(200);
+
+        ArgumentCaptor<String> emailBody = ArgumentCaptor.forClass(String.class);
+        verify(emailService).sendSimpleEmail(eq("Email-Recipient@example.com"),
+                eq("CodeCrow workspace invitation"), emailBody.capture());
+        String email = emailBody.getValue();
+        String token = email.substring(email.lastIndexOf('#') + 1);
+        int memberId = authenticatedRequest("invite-owner").get(workspace + "/members").then().statusCode(200)
+                .body("find { it.username == 'email-recipient' }.status", equalTo("PENDING"))
+                .extract().path("find { it.username == 'email-recipient' }.id");
+        authenticatedRequest("email-recipient").get(workspace + "/role").then().statusCode(403);
+        authenticatedRequest("email-recipient").post(workspace + "/invite/accept").then().statusCode(400);
+        authenticatedRequest("wrong-account").body(Map.of("token", token))
+                .post(workspace + "/invite/accept").then().statusCode(400);
+
+        var firstAttempt = authenticatedRequest("email-recipient").body(Map.of("token", token));
+        var duplicateAttempt = authenticatedRequest("email-recipient").body(Map.of("token", token));
+        var first = CompletableFuture.supplyAsync(() -> firstAttempt.post(workspace + "/invite/accept"));
+        var duplicate = duplicateAttempt.post(workspace + "/invite/accept");
+        var original = first.join();
+        assertThat(new int[]{original.statusCode(), duplicate.statusCode()}).containsExactlyInAnyOrder(200, 400);
+        var accepted = original.statusCode() == 200 ? original : duplicate;
+        accepted.then().body("status", equalTo("ACTIVE")).body("role", equalTo("REVIEWER"));
+        authenticatedRequest("invite-owner").delete(workspace + "/invite/" + memberId).then().statusCode(400);
+        authenticatedRequest("email-recipient").get(workspace + "/role").then().statusCode(200)
+                .body("role", equalTo("REVIEWER"));
+    }
 
     // ───────────────────────────────────────────────
     // Workspace Creation
