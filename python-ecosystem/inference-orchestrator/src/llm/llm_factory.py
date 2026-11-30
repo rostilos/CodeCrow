@@ -278,6 +278,11 @@ class ChatRunware(ChatOpenAI):
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        # Some Runware model routes reject temperature even when it is zero.
+        payload.pop("temperature", None)
+        extra_body = payload.get("extra_body")
+        if isinstance(extra_body, dict) and "temperature" in extra_body:
+            payload["extra_body"] = {key: value for key, value in extra_body.items() if key != "temperature"}
         if payload.get("tools") and "messages" in payload:
             for entry, message in zip(payload["messages"], self._convert_input(input_).to_messages()):
                 if entry["role"] == "assistant" and "reasoning_content" in message.additional_kwargs:

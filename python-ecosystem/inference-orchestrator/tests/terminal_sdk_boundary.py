@@ -27,6 +27,8 @@ async def exercise(model_type, correction, base_url=None, streaming=False):
             assert request.headers['authorization'] == 'Bearer offline-test-key'
             assert body['model'] == 'deepseek:v4@flash'
             assert body['max_completion_tokens'] == 512
+            assert 'temperature' not in body
+            assert body['top_p'] == 0.95
         if model_type is ChatOpenRouter:
             assert 'parallel_tool_calls' not in body
             assert body['provider'] == {'only': ['cloudflare', 'relace'], 'require_parameters': True}
@@ -73,8 +75,11 @@ async def exercise(model_type, correction, base_url=None, streaming=False):
         if base_url:
             with patch('llm.ssrf_safe_transport.create_ssrf_safe_http_client', return_value=None), \
                  patch('llm.ssrf_safe_transport.create_ssrf_safe_async_http_client', return_value=http):
-                model = LLMFactory.create_llm('deepseek:v4@flash', 'OPENAI_COMPATIBLE', 'offline-test-key',
-                                              ai_base_url=base_url, max_tokens=512)
+                model = LLMFactory.create_llm(
+                    'deepseek:v4@flash', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                    ai_base_url=base_url, max_tokens=512, temperature=0.0,
+                    ai_custom_parameters={'extra_body': {'temperature': 0.5, 'top_p': 0.95}},
+                )
             assert isinstance(model, model_type)
             model.streaming = streaming
         else:
@@ -192,6 +197,8 @@ async def exercise_lost_provider_response():
         requests = []
         def lost_response(request):
             requests.append(request)
+            if base_url == 'https://api.runware.ai/v1':
+                assert 'temperature' not in json.loads(request.content)
             raise httpx.ReadTimeout('Response lost after accepting request', request=request)
         async with httpx.AsyncClient(transport=httpx.MockTransport(lost_response)) as http:
             with httpx.Client(transport=httpx.MockTransport(lost_response)) as sync:
@@ -201,7 +208,7 @@ async def exercise_lost_provider_response():
                         ai_base_url=base_url, ai_custom_parameters={'max_retries': 5})
                 assert model.max_retries == 0
                 try:
-                    await model.ainvoke('offline response-loss test')
+                    await model.ainvoke('offline response-loss test', temperature=0.25)
                 except APITimeoutError as error:
                     from llm.provider_errors import raise_if_outcome_unknown
                     try:
