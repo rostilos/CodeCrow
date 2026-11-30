@@ -8,10 +8,16 @@ These models are used for the multi-stage PR review process:
 """
 
 import json
-from typing import Optional, List
+import logging
+from typing import Optional, List, Literal
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
-from model.output_schemas import CodeReviewIssue
+from model.output_schemas import CausalLine, CodeReviewIssue
+
+
+class SpecialistQuestion(BaseModel):
+    category: Literal["security", "state_integrity", "concurrency"]
+    question: str = Field(description="A remaining failure hypothesis, including its source or build evidence and the check that would resolve it.")
 
 
 class FileReviewOutput(BaseModel):
@@ -27,6 +33,19 @@ class FileReviewOutput(BaseModel):
         description="Confidence level (HIGH/MEDIUM/LOW)",
     )
     note: str = Field(default="", description="Optional analysis note")
+    specialistQuestions: Optional[List[SpecialistQuestion]] = Field(default=None, description="Outstanding specialist questions after source review. An empty list means no supplemental pass is needed.")
+
+    @field_validator("specialistQuestions", mode="before")
+    @classmethod
+    def usable_specialist_questions(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, list) and all(isinstance(q, SpecialistQuestion) or
+                isinstance(q, dict) and q.get("category") in ("security", "state_integrity", "concurrency")
+                and isinstance(q.get("question"), str) and q["question"].strip() for q in value):
+            return value
+        logging.getLogger(__name__).info("Ignoring malformed optional specialist routing; using batch cues")
+        return None
 
     @field_validator("issues", mode="before")
     @classmethod
@@ -132,6 +151,7 @@ class CrossFileIssue(BaseModel):
     title: str
     primary_file: str = Field(default="", description="The single most relevant file where this issue should be annotated")
     line: Optional[int] = Field(default=None, description="Line number in primary_file where the issue is most evident")
+    causalChangedLine: CausalLine = Field(default=None, description="HEAD line of the change causing an unchanged consequence in primary_file")
     codeSnippet: Optional[str] = Field(default=None, description="Verbatim code line from primary_file that anchors this issue")
     affected_files: List[str]
     description: str = Field(description="Concrete defect that remains in the post-change code; never a successful fix, praise, or optional standardization")

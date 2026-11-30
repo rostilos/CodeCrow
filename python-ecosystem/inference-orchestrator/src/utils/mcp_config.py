@@ -1,4 +1,6 @@
 from typing import Dict, Mapping, Optional, Tuple
+from importlib.util import find_spec
+from pathlib import Path
 import os
 import sys
 
@@ -119,6 +121,10 @@ class MCPConfigBuilder:
                 for key, value in rag_mcp_context.items()
                 if value is not None and str(value).strip()
             }
+            contracts = find_spec("codecrow_plugins")
+            if contracts and contracts.origin:
+                # The stdio SDK deliberately filters the parent environment.
+                rag_env["PYTHONPATH"] = str(Path(contracts.origin).resolve().parent.parent)
             rag_env["RAG_API_URL"] = os.environ.get(
                 "RAG_API_URL", "http://codecrow-rag-pipeline:8001"
             )

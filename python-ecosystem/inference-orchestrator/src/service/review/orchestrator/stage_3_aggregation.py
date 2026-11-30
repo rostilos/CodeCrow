@@ -3,6 +3,8 @@ Stage 3: Aggregation & final report — executive summary, optional MCP verifica
 """
 from service.review.execution_scheduler import invoke_review_model
 from service.review.inference_usage import record_compute_decision
+import hashlib
+from functools import cache
 import json
 import logging
 import os
@@ -189,6 +191,7 @@ async def execute_stage_3_aggregation(
     use_mcp_tools: bool = False,
     fallback_llm=None,
     inference_profile: Optional[ReviewInferenceProfile] = None,
+    candidate_ledger=None,
 ) -> Dict[str, Any]:
     verification_issues = _stage_3_verification_issue_map(stage_1_issues)
     if not verification_issues and not stage_2_results.cross_file_issues:
@@ -216,7 +219,6 @@ async def execute_stage_3_aggregation(
         request,
         processed_diff,
     )
-    stage_1_json = _summarize_issues_for_stage_3(stage_1_issues)
     stage_2_json = stage_2_results.model_dump_json(indent=2)
     plan_summary = _summarize_plan_for_stage_3(plan)
     try:
@@ -251,6 +253,23 @@ async def execute_stage_3_aggregation(
     additions = processed_diff.total_additions if processed_diff else 0
     deletions = processed_diff.total_deletions if processed_diff else 0
     review_revision = _review_revision(request)
+    reused = {}
+    if candidate_ledger is not None:
+        contents = {entry.path: entry.content for entry in getattr(getattr(request, "enrichmentData", None), "fileContents", None) or []
+                    if isinstance(entry.content, str) and not getattr(entry, "skipped", False)}
+
+        @cache
+        def source_digest(path):
+            return hashlib.sha256(contents[path].encode()).hexdigest() if path in contents else None
+
+        for key, issue in list(verification_issues.items()):
+            support = candidate_ledger.reusable_support(issue, review_revision, source_digest)
+            if support:
+                reused[key] = {**support, "candidateObjectId": id(issue),
+                               "verificationId": key, "stage": "stage_3_verification",
+                               "reasonCode": "prior_exact_assessment", "attempted": False}
+
+    stage_1_json = _summarize_issues_for_stage_3(stage_1_issues, reused)
     context = _Stage3PromptContext(
         repo_slug=request.projectVcsRepoSlug,
         pr_id=str(request.pullRequestId),
@@ -261,7 +280,7 @@ async def execute_stage_3_aggregation(
         deletions=deletions,
         recommendation=stage_2_results.pr_recommendation,
         incremental_context=incremental_context,
-        use_mcp_tools=use_mcp_tools,
+        use_mcp_tools=use_mcp_tools and (not reused or bool(verification_issues.keys() - reused.keys())),
         review_revision=review_revision,
         issue_inventory=_stage_3_issue_inventory(verification_issues),
         mcp_local_only=_request_mcp_local_only(request),
@@ -276,6 +295,7 @@ async def execute_stage_3_aggregation(
         complete_task_context=task_context,
         plan=plan,
         issue_by_verification_id=verification_issues,
+        prior_support=reused,
         token_budget=token_target,
         max_children=inference_profile.invocation_cap("stage_3_children"),
     )
@@ -311,6 +331,7 @@ async def execute_stage_3_aggregation(
         }
         if (
             shard.use_mcp_tools
+            and (shard_issues or not reused)
             and mcp_client
             and review_revision
         ):
@@ -349,6 +370,7 @@ async def execute_stage_3_aggregation(
         merged = _merge_stage_3_results(results)
     merged["report"] = markdown_report(merged.get("report") or "")
     receipts = merged.setdefault("verification_assessments", [])
+    receipts.extend(reused.values())
     recorded = {receipt.get("candidateObjectId") for receipt in receipts}
     admitted_ids = {key for shard in shards for key in shard.verification_ids}
     for key, issue in verification_issues.items():
@@ -483,7 +505,7 @@ def _response_finished_by_length(response) -> bool:
 # ── Summary builders ──────────────────────────────────────────
 
 
-def _summarize_issues_for_stage_3(issues: List[CodeReviewIssue]) -> str:
+def _summarize_issues_for_stage_3(issues: List[CodeReviewIssue], prior_support=None) -> str:
     # Resolved records are carried to the caller for historical state updates,
     # but they are not open review findings and must not be summarized as such.
     issues = [
@@ -512,7 +534,7 @@ def _summarize_issues_for_stage_3(issues: List[CodeReviewIssue]) -> str:
     # Emit a semantically compact record for every active issue instead of
     # clipping details to a top-ten list.
     records = [
-        _stage_3_verification_record(verification_id, issue)
+        _stage_3_verification_record(verification_id, issue, (prior_support or {}).get(verification_id))
         for verification_id, issue in _stage_3_verification_issue_map(issues).items()
     ]
     lines.append("\nComplete verification records (JSON):")

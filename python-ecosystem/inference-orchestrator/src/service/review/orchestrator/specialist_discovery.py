@@ -10,6 +10,7 @@ class ReviewSpecialist:
     name: str
     instructions: str
     cues: tuple[str, ...]
+    questions: tuple[str, ...] = ()
 
 
 SPECIALISTS = (
@@ -37,21 +38,34 @@ def select_specialist_batches(batches: list, prepared_context: Any, cap: int) ->
     for specialist in SPECIALISTS:
         choices = []
         for index, batch in enumerate(batches):
-            fragments = []
-            risk = 0
+            selected_items, questions = [], []
+            score = 0
             for item in batch:
                 file = item["file"]
-                fragments.extend(str(area) for area in getattr(file, "focus_areas", ()))
-                diff = prepared_context.diff_by_path.get(file.path)
-                # Diff headers (notably composer.lock) are not behavioral evidence.
-                fragments.extend(line[1:] for line in str(getattr(diff, "content", "")).splitlines()
-                                 if line.startswith(('+', '-')) and not line.startswith(('+++', '---')))
-                risk += int(str(getattr(file, "risk_level", "")).upper() in {"HIGH", "CRITICAL"})
-            text = "\n".join(fragments).casefold()
-            matches = sum(bool(re.search(r"\b" + re.escape(cue), text)) for cue in specialist.cues)
-            if matches:
-                choices.append((matches * 10 + risk, -index, batch))
+                if "_specialist_questions" in item:
+                    followups = [q.question for q in item["_specialist_questions"] if q.category == specialist.name]
+                    if not followups:
+                        continue
+                    questions.extend(f"{file.path}: {question}" for question in followups)
+                    score += 100
+                else:
+                    fragments = list(map(str, getattr(file, "focus_areas", ())))
+                    diff = prepared_context.diff_by_path.get(file.path)
+                    # Diff headers (notably composer.lock) are not behavioral evidence.
+                    fragments.extend(line[1:] for line in str(getattr(diff, "content", "")).splitlines()
+                                     if line.startswith(('+', '-')) and not line.startswith(('+++', '---')))
+                    text = "\n".join(fragments).casefold()
+                    matches = sum(bool(re.search(r"\b" + re.escape(cue), text)) for cue in specialist.cues)
+                    if not matches:
+                        continue
+                    score += matches * 10
+                selected_items.append(item)
+                score += int(str(getattr(file, "risk_level", "")).upper() in {"HIGH", "CRITICAL"})
+            if selected_items:
+                owned_batch = batch if len(selected_items) == len(batch) else selected_items
+                choices.append((score, -index, owned_batch, tuple(questions)))
         if choices:
-            score, index, batch = max(choices, key=lambda choice: choice[:2])
-            ranked.append((score, specialist.name, specialist, batch))
+            score, index, batch, questions = max(choices, key=lambda choice: choice[:2])
+            selected = ReviewSpecialist(specialist.name, specialist.instructions, specialist.cues, questions)
+            ranked.append((score, specialist.name, selected, batch))
     return [(specialist, batch) for _, _, specialist, batch in sorted(ranked, key=lambda item: (-item[0], item[1]))[:min(cap, specialist_limit())]]

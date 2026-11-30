@@ -31,6 +31,13 @@ class ChangeNode(BaseModel):
     summary: str = Field(description="Concrete behavior changed in this file; preserve distinct changes rather than a generic label")
     changes: list[str] = Field(default_factory=list, description="Distinct before/after behaviors, contracts, configuration or tests changed, with symbols/locations when available")
 
+    reviewQuestions: list[str] = Field(default_factory=list, description="Unresolved, source-specific questions about an affected input, caller, contract or failure path for the reviewer to verify.")
+
+    @field_validator("reviewQuestions", mode="before")
+    @classmethod
+    def _optional_questions(cls, value):
+        return [q for q in value if isinstance(q, str) and q.strip()] if isinstance(value, list) else []
+
 
 class ChangeArea(BaseModel):
     title: str = Field(description="Stable feature or subsystem name, not a batch number")
@@ -412,6 +419,10 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
                         "For every current diff part (including additions, deletions and renames), describe distinct before/after "
                         "behavior, contracts, configuration, error paths and tests. Only added/removed lines establish changes; "
                         "unchanged code is context. Label comment/documentation-only edits accurately.\n"
+                        "When a changed behavior raises a concrete uncertainty, put it in the file's reviewQuestions. "
+                        "Name the operation and the triggering input, state or caller, and the expected observable consequence. "
+                        "Check whether errors, partial data or configuration change that consequence. Leave the list empty "
+                        "when there is no source-specific question. Questions are leads for investigation, not findings.\n"
                         "Return current file descriptions in every required files slot, including identical edits. Group new "
                         "details into stable feature/subsystem changeAreas with actual changed paths. The host merges all file/area "
                         "details; do not repeat earlier records. Replace summary with a concise standalone overview of all scanned "
@@ -574,7 +585,9 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
                 summaries = list(dict.fromkeys([*([prior.summary] if prior else []), node.summary]))
                 if prior and prior.summary in node.summary:
                     summaries = [node.summary]
-                nodes[node.path] = ChangeNode(path=node.path, summary=' '.join(summaries), changes=details)
+                questions = list(dict.fromkeys([*(prior.reviewQuestions if prior else []), *node.reviewQuestions]))
+                nodes[node.path] = ChangeNode(path=node.path, summary=' '.join(summaries), changes=details,
+                                              reviewQuestions=questions)
                 by_path[node.path].setdefault('scanParts', []).append(dict(batch=number,
                     parts=[r.get('part', 1) for r in batch if r['path'] == node.path],
                     summary=node.summary, changes=node.changes))
@@ -602,6 +615,8 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
             for path, node in nodes.items():
                 by_path[path]["summary"] = node.summary
                 by_path[path]['changes'] = node.changes
+                if node.reviewQuestions:
+                    by_path[path]['reviewQuestions'] = node.reviewQuestions
             for record in batch:
                 item = by_path[record["path"]]
                 if item["scanStatus"] not in {"degraded", "unavailable"}:

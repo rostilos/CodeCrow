@@ -54,6 +54,8 @@ class Stage1PreparedContext:
     current_source_batch_char_budget: Optional[int] = None
     change_context: Optional[Dict[str, Any]] = None
     change_records: tuple = ()
+    relation_briefings: dict = field(default_factory=dict)
+    briefing_locks: dict = field(default_factory=dict)
 
 
 Stage1Batch = List[Dict[str, Any]]
@@ -79,6 +81,7 @@ class Stage1PromptMaterial:
     prepared_context: Stage1PreparedContext
     is_incremental: bool
     boundary_context: str
+    partial_tool_inventory: Optional[tuple[str, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -1475,6 +1478,46 @@ def _allocate_stage1_invocation_quotas(
         per_original_unit_cap,
     )
     return admitted_total
+
+
+def group_stage1_investigations(batches, summary, exploration_turns):
+    """Give independent changed behaviors their own review within admitted quotas."""
+    files = summary.get("files") if isinstance(summary, dict) else None
+    if not isinstance(files, list):
+        return batches
+    weights = {
+        file["path"]: len(file["changes"]) for file in files
+        if isinstance(file, dict) and isinstance(file.get("path"), str)
+        and isinstance(file.get("changes"), list)
+    }
+    if not weights:
+        return batches
+
+    investigations = []
+    for batch in batches:
+        allowance = batch[0]["_stage1_invocation_quota"]
+        remaining = batch
+        work = [max(1, weights.get(item["file"].path, 0)) for item in batch]
+        while allowance > 1 and len(remaining) > 1 and sum(work) > exploration_turns:
+            # Keep order and whole files. Aim for an equal share of the remaining work.
+            total = sum(work)
+            groups = min(allowance, len(work), (total + exploration_turns - 1) // exploration_turns)
+            prefix = 0
+            cuts = []
+            for index, weight in enumerate(work[:-1], 1):
+                prefix += weight
+                cuts.append((abs(prefix * groups - total), index))
+            _, cut = min(cuts)
+            group, remaining = remaining[:cut], remaining[cut:]
+            for item in group:
+                item["_stage1_invocation_quota"] = 1
+            investigations.append(group)
+            work = work[cut:]
+            allowance -= 1
+        for item in remaining:
+            item["_stage1_invocation_quota"] = allowance
+        investigations.append(remaining)
+    return investigations
 
 
 def _repack_stage1_batches_by_rendered_input(

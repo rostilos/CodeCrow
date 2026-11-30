@@ -255,6 +255,21 @@ class CandidateEvidenceLedger:
         if record is not None:
             record.assessments.append(dict(assessment))
 
+    def reusable_support(self, issue: CodeReviewIssue, revision: str, source_digest) -> Optional[dict]:
+        record = self.record_for(issue)
+        if not revision or not record or record.consolidated_candidate_ids or not record.assessments:
+            return None
+        receipt = record.assessments[-1]
+        if (receipt.get("stage") == "stage_1_verification" and receipt.get("completed")
+                and receipt.get("verdict") == "supported" and receipt.get("supportingEvidence")
+                and not receipt.get("contradictingEvidence") and not receipt.get("unresolvedQuestions")
+                and receipt.get("sourceDigests")
+                and all(source_digest(path) == digest for path, digest in receipt["sourceDigests"].items())
+                and not issue.evidenceGaps and receipt.get("revision") == revision
+                and receipt.get("assessedClaimDigest") == generation_prompt_digest(issue.model_dump_json())):
+            return receipt
+        return None
+
     def consolidate(self, retained: CodeReviewIssue, sources: Iterable[CodeReviewIssue]) -> None:
         """Keep original generation receipts when several findings become one."""
         record = self.record_for(retained)

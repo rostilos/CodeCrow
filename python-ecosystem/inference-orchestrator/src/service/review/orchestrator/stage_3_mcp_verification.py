@@ -153,6 +153,7 @@ def normalized_related_locations(issue: CodeReviewIssue) -> List[str]:
 def verification_record(
     verification_id: str,
     issue: CodeReviewIssue,
+    prior_support=None,
 ) -> Dict[str, Any]:
     if isinstance(issue, CodeReviewIssue):
         payload = issue.model_dump(mode="json")
@@ -163,6 +164,10 @@ def verification_record(
             field_name: safe_issue_field(issue, field_name)
             for field_name in CodeReviewIssue.model_fields
         }
+    if prior_support:
+        payload["completedAssessment"] = {"verdict": "supported", "reason": prior_support["reason"],
+                                          "sourceCitations": prior_support["supportingEvidence"]}
+        verification_id = ""  # Retained in report context; no new verification assignment.
     payload["reason"] = issue_reason_brief(issue)
     payload["relatedLocations"] = normalized_related_locations(issue)
     return {

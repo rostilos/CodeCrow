@@ -1082,6 +1082,7 @@ class MultiStageReviewOrchestrator:
                 use_mcp_tools=use_mcp,
                 fallback_llm=self.llm,
                 inference_profile=inference_profile,
+                candidate_ledger=candidate_ledger,
             )
             final_report = stage_3_result["report"]
             task_key = _task_evidence_key(request)
@@ -1330,6 +1331,7 @@ def _convert_cross_file_issues(cross_file_issues) -> List[CodeReviewIssue]:
             suggestedFixDiff=None,
             isResolved=False,
             codeSnippet=issue_snippet,
+            causalChangedLine=cfi.causalChangedLine,
             hypothesis=getattr(cfi, "hypothesis", "") or cfi.description,
             evidenceGaps=list(getattr(cfi, "evidenceGaps", ()) or ()),
             evidenceRefs=list(cfi.evidenceRefs or []),
@@ -1426,6 +1428,7 @@ def _register_stage_2_candidates(
             issue,
             processed_diff,
             exact_visible_hunks,
+            request=request,
         )
         if canonical_hunks:
             logger.info(

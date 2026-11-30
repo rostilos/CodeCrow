@@ -1702,7 +1702,7 @@ def test_schema_retry_answers_declined_tools_before_next_model_call(monkeypatch,
     assert middleware.after_model({**state, "run_model_call_count": 8}, None) == {"jump_to": "end"}
 
 
-def test_schema_retry_removes_only_noncompliant_free_form_response():
+def test_schema_retry_preserves_noncompliant_free_form_response():
     middleware = FinalResponseReserveMiddleware(
         exploration_model_calls=4,
         structured_output=True,
@@ -1733,7 +1733,6 @@ def test_schema_retry_removes_only_noncompliant_free_form_response():
 
     assert retry == {
         "jump_to": "model",
-        "messages": [_FakeRemoveMessage(id="unstructured-synthesis")],
     }
 
 
@@ -1763,7 +1762,7 @@ def test_final_response_reserve_ends_before_static_tool_node_can_execute_termina
     }
 
 
-def test_noncompliant_free_form_turn_is_removed_before_forced_recovery():
+def test_prose_turn_continues_exploration_with_history():
     middleware = FinalResponseReserveMiddleware(
         exploration_model_calls=4,
         structured_output=True,
@@ -1779,20 +1778,19 @@ def test_noncompliant_free_form_turn_is_removed_before_forced_recovery():
             _FakeRemoveMessage,
         ),
     ):
-        assert middleware.after_model(
+        continuation = middleware.after_model(
             state={
                 "run_model_call_count": 2,
                 "messages": [_FakeAIMessage(
-                    "analysis without a schema response",
+                    "Let me look at index.rs",
                     id="discarded-prose",
                 )],
             },
             runtime=None,
-        ) == {
-            "agent_final_response_start_call": 2,
-            "messages": [_FakeRemoveMessage(id="discarded-prose")],
-            "jump_to": "model",
-        }
+        )
+        assert continuation["jump_to"] == "model"
+        assert continuation["messages"][0]["role"] == "user"
+        assert "agent_final_response_start_call" not in continuation
 
         # A repository tool selected before the exploration allowance is spent
         # executes normally and is never removed.
@@ -2055,7 +2053,7 @@ async def test_structured_exploration_completes_directly_and_exposes_validated_j
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_free_form_exploration_response_is_identified_then_removed():
+async def test_free_form_exploration_response_is_preserved_for_next_tool_call():
     middleware = FinalResponseReserveMiddleware(
         exploration_model_calls=3,
         structured_output=True,
@@ -2105,12 +2103,9 @@ async def test_free_form_exploration_response_is_identified_then_removed():
 
     identified_message = response.result[0]
     assert identified_message.content == "The conclusion was returned as prose."
-    assert identified_message.id.startswith("codecrow-unstructured-response-")
-    assert decision == {
-        "agent_final_response_start_call": 2,
-        "messages": [_FakeRemoveMessage(id=identified_message.id)],
-        "jump_to": "model",
-    }
+    assert decision["jump_to"] == "model"
+    assert decision["messages"][0]["role"] == "user"
+    assert "agent_final_response_start_call" not in decision
 
 
 @pytest.mark.asyncio(loop_scope="function")

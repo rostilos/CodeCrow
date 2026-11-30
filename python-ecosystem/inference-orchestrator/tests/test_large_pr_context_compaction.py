@@ -49,3 +49,16 @@ async def test_150_file_10k_line_review_keeps_owned_context_through_the_last_bat
     assert sorted(path for batch in invocations for path in batch) == paths
     assert sorted(descriptions_seen, key=lambda file: file['path']) == summary['files']
     assert len(invocations) <= 10
+
+def test_agent_investigations_keep_exact_files_and_share_original_allowance():
+    from types import SimpleNamespace
+    from service.review.orchestrator.stage_1_local_packing import group_stage1_investigations
+
+    items = [{"file": SimpleNamespace(path=p), "_stage1_invocation_quota": 3} for p in "abcde"]
+    summary = {"files": [{"path": p, "changes": list(range(n))} for p, n in zip("abcde", (2, 7, 5, 3, 1))]}
+    assert group_stage1_investigations([items], {"files": None}, 6) == [items]
+    groups = group_stage1_investigations([items], summary, 6)
+    assert len(groups) == 3
+    assert [id(item) for group in groups for item in group] == list(map(id, items))
+    assert sum(group[0]["_stage1_invocation_quota"] for group in groups) == 3
+    assert all(item["_stage1_invocation_quota"] == 1 for item in items)

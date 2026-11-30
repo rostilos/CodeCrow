@@ -178,7 +178,7 @@ class TestBuildStage1:
         )
         assert "compact relation data" in result
 
-    def test_agent_prompt_requires_minimal_proposed_tree_tool_without_preload(self):
+    def test_agent_prompt_offers_focused_graph_lookup_without_preload(self):
         result = PromptBuilder.build_stage_1_batch_prompt(
             files=[{"path": "a.py", "diff": "+x"}],
             priority="HIGH",
@@ -194,7 +194,7 @@ class TestBuildStage1:
         assert "No structural context is preloaded in agentic mode" in result
         assert "Graph use is optional" not in result
         assert "structural-context section above states" in result
-        assert "begin with the required minimal-context call" in result
+        assert "choose a focused lookup for a remaining question" in result
         assert '["a.py"]' in result
         assert "Findings based only on source reads leave" in result
         assert "never invent or transform an Evidence ID" in result
@@ -219,7 +219,7 @@ class TestBuildStage1:
         assert "unchanged related units use pinned target bytes" in result
         assert "Finish the complete review" in result
         assert "exactly one review object" in result
-        assert "Required first call" in result
+        assert "Use for missing orientation" in result
         assert "Current File Content are the post-change authority" in result
         assert (
             "getBranchFileContent(workspace, repoSlug, branch, filePath, startLine?,"
@@ -544,3 +544,12 @@ class TestBuildStage3:
         assert "getReviewFileContent" in result
         assert "getPullRequestComments" not in result
         assert "getBranchFileContent" not in result
+
+
+def test_partial_graph_inventory_only_names_tools_available_to_this_batch():
+    prompt = PromptBuilder.build_stage_1_batch_prompt(
+        files=[{"path": "a.py", "diff": "+a()"}], priority="HIGH", use_mcp_tools=True,
+        target_branch="main", structural_tools_available=True, review_file_tool_available=True,
+        partial_tool_inventory=("queryCodeGraph", "getReviewFileContent"))
+    assert "Available repository tools: queryCodeGraph, getReviewFileContent" in prompt
+    assert "getStructuralUnit" not in prompt and "getMinimalReviewContext" not in prompt

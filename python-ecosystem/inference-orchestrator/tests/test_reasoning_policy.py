@@ -191,17 +191,18 @@ async def test_stage_0_and_stage_1_use_low_reasoning_for_structured_analysis():
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_cross_file_is_bounded_low_reasoning_and_verification_stays_high():
+@pytest.mark.parametrize("configured,expected", [(None, "low"), ("high", "high"), ("none", "none")])
+async def test_cross_file_uses_analysis_effort_and_verification_stays_high(configured, expected):
     cross_file = CrossFileAnalysisResult(
         pr_risk_level="LOW",
         cross_file_issues=[],
         pr_recommendation="approve",
         confidence="HIGH",
     )
-    stage_2_llm = ChatOpenRouter([cross_file])
+    stage_2_llm = ChatOpenRouter([cross_file], extra_body={"reasoning": {"effort": configured}})
 
     assert await _invoke_stage_2_llm(stage_2_llm, "cross-file prompt", "test") == cross_file
-    assert _effort(stage_2_llm.calls[0]) == "low"
+    assert _effort(stage_2_llm.calls[0]) == expected
     assert stage_2_llm.calls[0][1]["max_tokens"] == (
         STAGE2_MAX_OUTPUT_TOKENS
     )
@@ -358,3 +359,10 @@ async def test_direct_output_recoveries_disable_reasoning():
     }
     assert _effort(report_llm.calls[0]) == "low"
     assert _effort(report_llm.calls[1]) == "none"
+
+
+def test_compatible_endpoint_with_configured_effort_uses_invocation_effort():
+    model = type("ChatOpenAI", (), {"reasoning_effort": "high"})()
+    assert reasoning_request_kwargs(model, ReasoningEffort.MEDIUM) == {"reasoning_effort": "medium"}
+    assert reasoning_request_kwargs(model, ReasoningEffort.NONE) == {"reasoning_effort": "none"}
+    assert model.reasoning_effort == "high"

@@ -185,6 +185,7 @@ class PromptBuilder:
         plugin_context: str = "",
         batch_boundary_context: str = "",
         directory_tool_available: bool = False,
+        partial_tool_inventory=None,
     ) -> str:
         """
         Build prompt for Stage 1: Batch File Review.
@@ -282,7 +283,7 @@ CONTEXT CITATION RULES:
         elif use_mcp_tools and structural_tools_available:
             structural_context_section = """STRUCTURAL REPOSITORY CONTEXT:
 (No structural context is preloaded in agentic mode. Request-bound proposed-tree
-tools are available below; begin with the required minimal-context call.)"""
+tools are available below; choose a focused lookup for a remaining question.)"""
         else:
             structural_context_section = """STRUCTURAL REPOSITORY CONTEXT:
 (No structural relation metadata or graph tools are available for this batch.)"""
@@ -310,6 +311,11 @@ tools are available below; begin with the required minimal-context call.)"""
 
         # Conditionally append MCP tool instructions
         if use_mcp_tools and target_branch:
+            if partial_tool_inventory is not None:
+                return prompt + ("\nAvailable repository tools: " + ", ".join(partial_tool_inventory)
+                    + f"\nRepository: {vcs_workspace}/{vcs_repo_slug}. Target ref: {target_branch}."
+                    + "\nUse each tool's declared parameters. Follow named relationships to exact source when needed. "
+                    "Continue with supplied evidence when retrieval is incomplete. Cite only returned evidence IDs.")
             if review_file_tool_available:
                 branch_file_tool_section = ""
                 review_file_tool_section = """

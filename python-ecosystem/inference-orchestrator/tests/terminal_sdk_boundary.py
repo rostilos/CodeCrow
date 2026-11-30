@@ -85,6 +85,11 @@ async def exercise_openrouter_exploration():
         assert body['provider'] == routing
         assert {t['function']['name'] for t in body['tools']} == {'read_source', 'FileReviewBatchOutput'}
         if len(requests) == 1:
+            return httpx.Response(200, json={'id': 'offline-plan', 'object': 'chat.completion', 'model': 'offline',
+                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {
+                    'role': 'assistant', 'content': 'Let me look at the implementation.'}}]})
+        if len(requests) == 2:
+            assert any(m.get('content') == 'Let me look at the implementation.' for m in body['messages'])
             name, args = 'read_source', {'path': 'a.py'}
         else:
             assert body['messages'][-1]['role'] == 'tool'
@@ -98,10 +103,11 @@ async def exercise_openrouter_exploration():
         model = ChatOpenRouter(api_key='offline-test-key', model='offline', http_async_client=http, max_retries=0,
                                extra_body={'provider': routing})
         graph = create_agent(model, tools=[read_source], response_format=ToolStrategy(FileReviewBatchOutput),
-            middleware=[FinalResponseReserveMiddleware(exploration_model_calls=2, structured_output=True)])
+            middleware=[FinalResponseReserveMiddleware(exploration_model_calls=4, structured_output=True),
+                        ModelCallLimitMiddleware(run_limit=6, exit_behavior="error")])
         result = await graph.ainvoke({'messages': [('user', 'Review a.py')]})
         assert result['structured_response'].reviews[0].file == 'a.py'
-        assert len(requests) == 2 and tool_reads == ['a.py']
+        assert len(requests) == 3 and tool_reads == ['a.py']
 
 
 async def exercise_compatible_recovery():
@@ -136,7 +142,7 @@ async def exercise_compatible_recovery():
                         else:
                             result = await _invoke_stage_2_llm(model, 'Review a.py', 'budget-check', force_unstructured=raw)
                             assert result is not None and result.cross_file_issues == []
-                        effort = 'none' if stage == 1 or raw else 'low'
+                        effort = 'none' if stage == 1 or raw else 'high'
                         body = requests[-1]
                         assert body['max_tokens'] == expected and 'max_completion_tokens' not in body
                         assert body['reasoning_effort'] == effort and body['reasoning'] == {'effort': effort}

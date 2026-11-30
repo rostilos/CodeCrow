@@ -149,7 +149,7 @@ def test_scan_generation_requires_each_current_path_without_blocking_partial_rec
     schema = model.model_json_schema()
     assert schema['properties']['files']['required'] == paths
     response = {'summary': 'Updates documentation.', 'files': {
-        paths[0]: {'summary': 'Uses the page title.', 'changes': ['Prefers pageTitle over title.']}}}
+        paths[0]: {'summary': 'Uses the page title.', 'changes': ['Prefers pageTitle over title.'], 'reviewQuestions': ['What happens when pageTitle is empty?']}}}
     assert list(Draft202012Validator(schema).iter_errors(response))
     partial = model.model_validate(response)
     assert partial.files[0].path == paths[0] and len(partial.files) == 1
@@ -158,6 +158,8 @@ def test_scan_generation_requires_each_current_path_without_blocking_partial_rec
     result = model.model_validate(response)
     assert [node.path for node in result.files] == paths
     assert result.files[0].changes == ['Prefers pageTitle over title.']
+    assert result.files[0].reviewQuestions == ['What happens when pageTitle is empty?']
+    assert result.files[1].reviewQuestions == []
     assert schema['properties']['files']['properties'][paths[0]] == {'$ref': '#/$defs/FileChangeDescription'}
     assert 'path' not in schema['$defs']['FileChangeDescription']['properties']
 
@@ -168,7 +170,8 @@ def test_scan_generation_requires_each_current_path_without_blocking_partial_rec
 async def test_path_keyed_scan_retains_descriptions_and_reports_real_omissions(monkeypatch, structured, missing):
     paths = ['one/hooks.md', 'two/hooks.md']
     payload = {'summary': 'Updates title examples.', 'files': {
-        path: {'summary': f'Uses pageTitle in {path}.', 'changes': ['Falls back to title.']}
+        path: {'summary': f'Uses pageTitle in {path}.', 'changes': ['Falls back to title.'],
+               'reviewQuestions': ['Does an empty title use the fallback?']}
         for path in (paths[:1] if missing else paths)}}
     seen = []
     async def invoke(prompt, **kwargs):
@@ -187,6 +190,10 @@ async def test_path_keyed_scan_retains_descriptions_and_reports_real_omissions(m
     assert result['semanticStatus'] == ('degraded' if missing else 'complete')
     assert result['files'][0]['summary'] == payload['files'][paths[0]]['summary']
     assert result['files'][0]['changes'] == ['Falls back to title.']
+    assert result['files'][0]['reviewQuestions'] == ['Does an empty title use the fallback?']
+    assert 'Does an empty title use the fallback?' in str(scan.prepare_change_summary_context(result))
+    assert result['files'][0]['reviewQuestions'] == ['Does an empty title use the fallback?']
+    assert 'Does an empty title use the fallback?' in str(scan.prepare_change_summary_context(result))
     if missing:
         assert result['files'][1]['scanStatus'] == 'degraded'
         assert any(paths[1] in diagnostic for diagnostic in result['diagnostics'])
@@ -260,7 +267,7 @@ async def test_scan_deadline_scales_with_batches_and_reserves_review_time(monkey
     result = await scan.scan_pr_changes(SimpleNamespace(ainvoke=invoke),
         request(rawDiff=''.join(diff(p) for p in paths), changedFiles=paths))
     assert len(calls) == expected_batches
-    assert timeouts == ([780] * 5 if remaining == 3300 else [80, 30])
+    assert timeouts == ([2040] * 5 if remaining == 3300 else [80, 30])
     assert (result['semanticStatus'] == 'complete') is (expected_batches == 5)
     assert len(result['changeAreas'][0]['changes']) == min(61, 15 * expected_batches)
 
@@ -272,7 +279,7 @@ async def test_large_sequential_scan_reserves_parallel_review_time(monkeypatch, 
     clock = [0.0]
     @asynccontextmanager
     async def timeout(seconds):
-        assert 0 < seconds <= 780
+        assert 0 < seconds <= 2040
         yield
     monkeypatch.setattr(scan, 'asyncio', SimpleNamespace(
         get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), timeout=timeout))

@@ -1,7 +1,7 @@
 """Stage 1: Parallel file reviews with exact repository context."""
 from llm.provider_errors import raise_if_outcome_unknown
 from service.review.execution_scheduler import invoke_review_model, optional_work_budget, optional_timeout_seconds
-from service.review.inference_usage import record_compute_decision
+from service.review.inference_usage import record_compute_decision, specialist_usage
 from service.review.orchestrator.specialist_discovery import ReviewSpecialist, select_specialist_batches
 import asyncio
 from contextlib import AsyncExitStack
@@ -21,7 +21,7 @@ from model.output_schemas import CodeReviewIssue
 from model.multi_stage import FileReviewBatchOutput, FileReviewOutput, ReviewPlan
 from utils.prompts.prompt_builder import PromptBuilder
 from service.review.change_summary import render_change_summary_context, group_review_items_by_scan, prepare_change_summary_context
-from service.review.change_context_records import change_context_records, focused_change_context
+from service.review.change_context_records import change_context_records, focused_change_context, scoped_change_context
 from service.review.change_graph import graph_symbol_context
 from utils.diff_processor import (
     DiffChangeType,
@@ -69,6 +69,7 @@ from service.review.orchestrator.stage_1_local_packing import (
     _Stage1EvidenceAtom,
     _add_path_lookup,
     _allocate_stage1_invocation_quotas,
+    group_stage1_investigations,
     _all_stage1_hunk_ids,
     _apply_compacted_stage_1_omission,
     _chunk_diff_preserving_hunks,
@@ -99,6 +100,7 @@ from service.review.orchestrator.stage_1_local_packing import (
     pack_stage1_local_batches,
 )
 from service.review.orchestrator.stage_1_rag_retrieval import (
+    fetch_stage1_relation_briefing,
     Stage1RagState,
     STAGE1_RELATION_BRIEFING_MAX_CHARS,
     has_exact_proposed_tree_binding,
@@ -108,7 +110,6 @@ from service.review.orchestrator.stage_1_tool_inventory import (
     STAGE1_OPTIONAL_RUNTIME_TOOL_NAMES,
     STAGE1_RUNTIME_VERIFICATION_TOOL_NAME,
     STAGE1_BRANCH_FILE_TOOL_NAME,
-    STAGE1_MINIMAL_REVIEW_CONTEXT_TOOL_NAME,
     STAGE1_QUERY_GRAPH_TOOL_NAME,
     STAGE1_REVIEW_CONTEXT_TOOL_NAME,
     STAGE1_REVIEW_FILE_TOOL_NAME,
@@ -134,7 +135,7 @@ from service.review.snapshot_identity import (
 )
 from llm.reasoning_policy import (
     ReasoningEffort, review_output_token_limit, output_token_request_kwargs,
-    reasoning_request_kwargs, stage_one_direct_effort,
+    analytical_effort, reasoning_request_kwargs, stage_one_direct_effort,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,6 +217,12 @@ class _Stage1DirectFallbackPrompt:
 class _Stage1ReviewOrigin:
     generation_prompt: str
     source_phase: Optional[str]
+
+
+class _PartialBatchReview(RuntimeError):
+    def __init__(self, cause: Exception, issues: List[CodeReviewIssue]):
+        super().__init__(str(cause))
+        self.issues = issues
 
 
 @dataclass
@@ -1309,6 +1316,7 @@ def _render_stage1_prompt(
         deleted_files=getattr(material.request, "deletedFiles", None),
         task_context=material.task_context,
         use_mcp_tools=mcp_tools_enabled,
+        partial_tool_inventory=material.partial_tool_inventory,
         structural_tools_available=(
             mcp_tools_enabled
             if structural_tools_available is None
@@ -1340,14 +1348,24 @@ def _render_stage1_prompt(
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             logger.warning('Optional PR change context malformed; source review continues')
             prepared.change_context = {}
-    symbols = None
-    if 'entities' in prepared.change_context.get('graph', {}):
-        try:
-            symbols = graph_symbol_context(summary['graph'], material.batch_file_paths)
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-            logger.warning('Optional focused symbol context unavailable; retaining file descriptions')
-    prompt += render_change_summary_context(focused_change_context(
-        prepared.change_context, material.batch_file_paths, prepared.change_records, symbols))
+    if structural_tools_available or structural_context_text:
+        # The graph remains queryable. Keep the batch's review plan and named
+        # file relationships here; the host briefing supplies the exact units.
+        paths = set(material.batch_file_paths)
+        records = [record for record in prepared.change_records
+                   if record.field in {"files", "relationships", "changeAreas"}
+                   and paths.intersection(record.paths)]
+        context = scoped_change_context(
+            {key: value for key, value in prepared.change_context.items() if key != "graph"}, records)
+    else:
+        symbols = None
+        if 'entities' in prepared.change_context.get('graph', {}):
+            try:
+                symbols = graph_symbol_context(summary['graph'], material.batch_file_paths)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                logger.warning('Optional focused symbol context unavailable; retaining file descriptions')
+        context = focused_change_context(prepared.change_context, material.batch_file_paths, prepared.change_records, symbols)
+    prompt += render_change_summary_context(context)
     return prompt, plugin_context_text
 
 
@@ -2697,6 +2715,10 @@ async def execute_stage_1_file_reviews(
         stage1_invocation_cap,
         inference_profile.invocation_cap("stage_1_per_unit"),
     )
+    if agent_service is not None:
+        batches = group_stage1_investigations(
+            batches, getattr(request, "prChangeSummary", None), STAGE1_AGENT_MAX_STEPS,
+        )
     if (
         agent_service is not None
         and getattr(request, "mcpLocalOnly", False) is True
@@ -2791,6 +2813,8 @@ async def execute_stage_1_file_reviews(
                 review_unit_state.failed_batches[batch_idx] = str(exc)
                 logger.warning("Stage 1 batch %d failed; retaining other batches: %s", batch_idx, exc)
                 emit_status(event_callback, "stage_1_batch_failed", f"Stage 1 batch {batch_idx} did not complete")
+                if isinstance(exc, _PartialBatchReview):
+                    batch_results[batch_idx] = exc.issues
                 return batch_idx, None, unit_ids
             return batch_idx, result, unit_ids
 
@@ -2832,7 +2856,7 @@ async def execute_stage_1_file_reviews(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    record_compute_decision("stage_1_result", total=len(batches), completed=len(batch_results),
+    record_compute_decision("stage_1_result", total=len(batches), completed=len(batches) - len(review_unit_state.failed_batches),
                             failed=len(review_unit_state.failed_batches))
     if not review_unit_state.failed_batches:
         review_unit_state.assert_complete()
@@ -2860,16 +2884,19 @@ async def execute_stage_1_file_reviews(
             if remaining <= 0:
                 outcome = "skipped_budget_exhausted"
             else:
+                specialist_paths = {item["file"].path for item in batch}
                 async with AsyncExitStack() as provider_resources:
                     async with asyncio.timeout(remaining):
                         await provider_resources.enter_async_context(provider_execution_scope(llm))
-                        supplemental = await review_file_batch(
-                            llm, request, batch, rag_client, prepared_context,
-                            is_incremental=is_incremental, fallback_llm=fallback_llm,
-                            rag_state=rag_state, candidate_ledger=specialist_ledger,
-                            agent_service=agent_service, event_callback=event_callback,
-                            specialist=specialist,
-                        )
+                        with specialist_usage(specialist.name):
+                            supplemental = await review_file_batch(
+                                llm, request, batch, rag_client, prepared_context,
+                                is_incremental=is_incremental, fallback_llm=fallback_llm,
+                                rag_state=rag_state, candidate_ledger=specialist_ledger,
+                                agent_service=agent_service, event_callback=event_callback,
+                                specialist=specialist,
+                                prior_issues=[issue for issue in all_issues if issue.file in specialist_paths],
+                            )
                 all_issues.extend(supplemental)
                 outcome = "completed"
         except TimeoutError:
@@ -2962,6 +2989,7 @@ async def review_file_batch(
     event_callback: Optional[Callable[[Dict], None]] = None,
     agent_telemetry: Optional[Stage1AgentTelemetryRecorder] = None,
     specialist: Optional[ReviewSpecialist] = None,
+    prior_issues: Sequence[CodeReviewIssue] = (),
 ) -> List[CodeReviewIssue]:
     if prepared_context is not None and not isinstance(prepared_context, Stage1PreparedContext):
         # Backwards compatibility for older direct callers/tests that pass
@@ -2979,9 +3007,17 @@ async def review_file_batch(
     if specialist is not None:
         specialist_directive = (
             "\nSPECIALIST DISCOVERY: " + specialist.name + "\n" + specialist.instructions
-            + "\nThis is a supplemental category pass. Keep the same exact changed-hunk anchors, "
+            + "\nThis is a supplemental category pass. Link unchanged consequences to the causal changed line, "
               "report unique defects, state a concrete hypothesis and remaining evidence gaps."
         )
+        if getattr(specialist, "questions", ()):
+            specialist_directive += "\nOutstanding questions from primary review: " + json.dumps(specialist.questions, ensure_ascii=False)
+        if prior_issues:
+            specialist_directive += "\nAlready reviewed claims and open questions:\n" + json.dumps([
+                {"file": issue.file, "line": issue.line, "claim": issue.hypothesis or issue.title or issue.reason,
+                 "evidence": issue.codeSnippet, "remaining": issue.evidenceGaps}
+                for issue in prior_issues], ensure_ascii=False)
+        specialist_directive += "\nInvestigate a remaining category-specific failure or disconfirming case. Avoid repeating resolved work."
         material.boundary_context += specialist_directive
     batch_file_paths = material.batch_file_paths
     requested_agentic_mode = (
@@ -3003,7 +3039,7 @@ async def review_file_batch(
     )
     if not review_file_tool_available:
         repository_agent_tools = repository_agent_tools.difference({
-            STAGE1_REVIEW_FILE_TOOL_NAME,
+            STAGE1_REVIEW_FILE_TOOL_NAME, "searchReviewSource",
         })
     else:
         # One request-bound read tool covers both proposed and unchanged paths.
@@ -3037,18 +3073,23 @@ async def review_file_batch(
         | STAGE1_OPTIONAL_RUNTIME_TOOL_NAMES.intersection(available_agent_tools)
         | (available_structural_tools if structural_agent_mode else frozenset())
     )
+    if (structural_agent_mode and available_structural_tools != STAGE1_STRUCTURAL_TOOL_NAMES
+            or agentic_mode and not repository_agent_tools.intersection({STAGE1_BRANCH_FILE_TOOL_NAME, STAGE1_REVIEW_FILE_TOOL_NAME})):
+        material.partial_tool_inventory = tuple(sorted(agent_tool_names))
     token_budget = _stage1_batch_token_limit(request)
-    # Proposed-tree mutation is completed once before MCP startup. Stage 1 does
-    # not issue a hidden per-batch graph request: eligible batches make one
-    # observable required model tool call against the sealed read-only receipt.
-    preloaded_structural_context = ""
-    preloaded_structural_evidence: Dict[
-        str, tuple[Dict[str, Any], ...]
-    ] = {}
-    relation_briefing_response: Optional[Dict[str, Any]] = None
-    visible_briefing_response: Dict[str, Any] = {}
-    relation_briefing_eligible = False
+    briefing_key = tuple(sorted(set(batch_file_paths)))
+    relation_briefing_eligible = bool(rag_client and _has_exact_proposed_tree_binding(request))
     relation_briefing_attempted = False
+    relation_briefing_response = None
+    if relation_briefing_eligible:
+        async with prepared_context.briefing_locks.setdefault(briefing_key, asyncio.Lock()):
+            if briefing_key not in prepared_context.relation_briefings:
+                relation_briefing_attempted = True
+                prepared_context.relation_briefings[briefing_key] = await fetch_stage1_relation_briefing(
+                    rag_client, request, batch_file_paths)
+            relation_briefing_response = prepared_context.relation_briefings[briefing_key]
+    preloaded_structural_context, visible_briefing_response = _safe_stage1_relation_briefing_capsule(relation_briefing_response)
+    preloaded_structural_evidence = structural_relation_evidence(visible_briefing_response)
 
     if not material.file_metadata_text:
         logger.debug(f"No structured parser metadata for batch {batch_file_paths}")
@@ -3199,6 +3240,7 @@ async def review_file_batch(
                 )
             )
             if recovery_material is not material:
+                recovery_material.partial_tool_inventory = material.partial_tool_inventory
                 recovery_material.boundary_context += specialist_directive
             return recovery_material
 
@@ -3337,153 +3379,13 @@ async def review_file_batch(
             batch_file_paths
         )
 
-        primary_agent_error: Optional[Exception] = None
-        try:
-            issues = await _invoke_stage_1_batch_llm(
-                llm,
-                invocation_prompt,
-                batch_file_paths,
-                label=(
-                    "agentic primary" if agentic_mode else "structured primary"
-                ),
-                agent_service=agent_service if agentic_mode else None,
-                event_callback=event_callback,
-                direct_fallback_prompt=direct_invocation_prompt,
-                direct_fallback_prompt_factory=prepare_direct_fallback_prompt,
-                agent_allowed_tool_names=agent_tool_names,
-                agent_max_steps=3 if specialist is not None else STAGE1_AGENT_MAX_STEPS,
-                agent_phase="primary",
-                agent_complete_current_source_paths=tuple(sorted(
-                    material.complete_current_file_paths
-                )),
-                agent_visible_evidence_by_id=primary_visible_evidence,
-                rag_state=rag_state,
-                request=request,
-                invocation_trace=invocation_trace,
-                agent_context_holder=agent_context_holder,
-                agent_telemetry=agent_telemetry,
-                review_accumulator=review_accumulator,
-                fail_closed_agent=local_only_agent_required,
-            )
-        except Exception as error:
-            raise_if_outcome_unknown(error)
-            if not local_only_agent_required:
-                raise
-            primary_agent_error = error
-            issues = None
-        if issues is None:
-            if local_only_agent_required:
-                recovery_paths = review_accumulator.missing_paths()
-                if not recovery_paths:
-                    raise RuntimeError(
-                        "Local-only Stage 1 primary agent failed after complete "
-                        "schema coverage; no missing-path recovery was eligible"
-                    ) from primary_agent_error
-
-                recovery_material = prepare_recovery_material(recovery_paths)
-                recovery_visible_evidence = dict(base_visible_evidence)
-                recovery_prompt, recovery_plugin_context = _render_stage1_prompt(
-                    recovery_material,
-                    invocation_structural_context,
-                    visible_evidence_by_id=recovery_visible_evidence,
-                    use_mcp_tools=True,
-                    structural_tools_available=structural_agent_mode,
-                    review_file_tool_available=review_file_tool_available,
-                    directory_tool_available="getDirectoryByPath" in repository_agent_tools,
-                )
-                visible_evidence_by_generation_prompt[
-                    recovery_prompt
-                ] = recovery_visible_evidence
-                recovery_context_holder: Dict[str, Any] = {
-                    "response": None,
-                    "responses": [],
-                }
-                if agent_telemetry is not None:
-                    agent_telemetry.begin_repository_agent_recovery()
-                logger.warning(
-                    "Local-only Stage 1 primary agent did not complete batch "
-                    "coverage; retrying exactly once through the repository "
-                    "agent for missing paths=%s (preserved=%d, prompt_chars=%d, "
-                    "plugin_chars=%d): %s",
-                    recovery_paths,
-                    len(review_accumulator.reviews_by_path),
-                    len(recovery_prompt),
-                    len(recovery_plugin_context),
-                    primary_agent_error or "empty primary result",
-                )
-                try:
-                    issues = await _invoke_stage_1_batch_llm(
-                        llm,
-                        recovery_prompt,
-                        recovery_paths,
-                        label="agentic missing-path recovery",
-                        agent_service=agent_service,
-                        event_callback=event_callback,
-                        agent_allowed_tool_names=agent_tool_names,
-                        agent_max_steps=STAGE1_AGENT_MAX_STEPS,
-                        agent_phase="missing_path_recovery",
-                        agent_complete_current_source_paths=tuple(sorted(
-                            recovery_material.complete_current_file_paths
-                        )),
-                        agent_visible_evidence_by_id=recovery_visible_evidence,
-                        rag_state=rag_state,
-                        request=request,
-                        invocation_trace=invocation_trace,
-                        agent_context_holder=recovery_context_holder,
-                        agent_telemetry=agent_telemetry,
-                        review_accumulator=review_accumulator,
-                        fail_closed_agent=True,
-                    )
-                except Exception as recovery_error:
-                    raise RuntimeError(
-                        "Local-only Stage 1 failed after one bounded "
-                        "repository-agent recovery for missing paths: "
-                        + ", ".join(recovery_paths)
-                    ) from recovery_error
-                if issues is None or review_accumulator.missing_paths():
-                    raise RuntimeError(
-                        "Local-only Stage 1 repository-agent recovery returned "
-                        "incomplete coverage; direct output recovery is disabled"
-                    )
-            else:
-                recovery_paths = review_accumulator.missing_paths()
-                logger.info(
-                    "Stage 1 structured response was unusable for %s evidence "
-                    "shard %d/%d; retrying once as a reasoning-free direct "
-                    "output request",
-                    recovery_paths,
-                    invocation_index,
-                    len(invocations),
-                )
-                recovery_prompt = (
-                    await prepare_direct_fallback_prompt(recovery_paths)
-                ).prompt
-                issues = await _invoke_stage_1_batch_llm(
-                    retry_llm,
-                    invocation_prompt,
-                    recovery_paths,
-                    label="direct-output recovery",
-                    force_unstructured=True,
-                    event_callback=event_callback,
-                    direct_fallback_prompt=recovery_prompt,
-                    invocation_trace=invocation_trace,
-                    agent_telemetry=agent_telemetry,
-                    review_accumulator=review_accumulator,
-                )
-        if issues is None:
-            logger.debug(
-                "Batch review parse failure for %s evidence shard %d/%d. "
-                "The batch will fail so missing results cannot be published "
-                "as a clean review.",
-                batch_file_paths,
-                invocation_index,
-                len(invocations),
-            )
-            raise RuntimeError(
-                "Stage 1 batch produced no valid result after all configured "
-                "attempts: " + ", ".join(batch_file_paths)
-            )
-        if review_accumulator.reviews_by_path:
+        def retain_completed_reviews():
+            if specialist is None:
+                for item in batch_items:
+                    path = normalize_repository_path(item["file"].path)
+                    review = review_accumulator.reviews_by_path.get(path)
+                    if review is not None and review.specialistQuestions is not None:
+                        item["_specialist_questions"] = review.specialistQuestions
             merged_issues: List[CodeReviewIssue] = []
             for review_output, origin in review_accumulator.outputs_by_origin():
                 origin_issues = _extract_calibrated_issues(review_output)
@@ -3500,6 +3402,163 @@ async def review_file_batch(
                 )
                 merged_issues.extend(origin_issues)
             all_issues.extend(merged_issues)
+
+        try:
+            primary_agent_error: Optional[Exception] = None
+            try:
+                issues = await _invoke_stage_1_batch_llm(
+                    llm,
+                    invocation_prompt,
+                    batch_file_paths,
+                    label=(
+                        "agentic primary" if agentic_mode else "structured primary"
+                    ),
+                    agent_service=agent_service if agentic_mode else None,
+                    event_callback=event_callback,
+                    direct_fallback_prompt=direct_invocation_prompt,
+                    direct_fallback_prompt_factory=prepare_direct_fallback_prompt,
+                    agent_allowed_tool_names=agent_tool_names,
+                    agent_max_steps=3 if specialist is not None else STAGE1_AGENT_MAX_STEPS,
+                    agent_phase="primary",
+                    agent_complete_current_source_paths=tuple(sorted(
+                        material.complete_current_file_paths
+                    )),
+                    agent_visible_evidence_by_id=primary_visible_evidence,
+                    rag_state=rag_state,
+                    request=request,
+                    invocation_trace=invocation_trace,
+                    agent_context_holder=agent_context_holder,
+                    agent_telemetry=agent_telemetry,
+                    review_accumulator=review_accumulator,
+                    fail_closed_agent=local_only_agent_required,
+                )
+            except Exception as error:
+                raise_if_outcome_unknown(error)
+                if not local_only_agent_required:
+                    raise
+                primary_agent_error = error
+                issues = None
+            if issues is None:
+                if local_only_agent_required:
+                    recovery_paths = review_accumulator.missing_paths()
+                    if not recovery_paths:
+                        raise RuntimeError(
+                            "Local-only Stage 1 primary agent failed after complete "
+                            "schema coverage; no missing-path recovery was eligible"
+                        ) from primary_agent_error
+
+                    recovery_material = prepare_recovery_material(recovery_paths)
+                    recovery_visible_evidence = dict(base_visible_evidence)
+                    recovery_prompt, recovery_plugin_context = _render_stage1_prompt(
+                        recovery_material,
+                        invocation_structural_context,
+                        visible_evidence_by_id=recovery_visible_evidence,
+                        use_mcp_tools=True,
+                        structural_tools_available=structural_agent_mode,
+                        review_file_tool_available=review_file_tool_available,
+                        directory_tool_available="getDirectoryByPath" in repository_agent_tools,
+                    )
+                    visible_evidence_by_generation_prompt[
+                        recovery_prompt
+                    ] = recovery_visible_evidence
+                    recovery_context_holder: Dict[str, Any] = {
+                        "response": None,
+                        "responses": [],
+                    }
+                    if agent_telemetry is not None:
+                        agent_telemetry.begin_repository_agent_recovery()
+                    logger.warning(
+                        "Local-only Stage 1 primary agent did not complete batch "
+                        "coverage; retrying exactly once through the repository "
+                        "agent for missing paths=%s (preserved=%d, prompt_chars=%d, "
+                        "plugin_chars=%d): %s",
+                        recovery_paths,
+                        len(review_accumulator.reviews_by_path),
+                        len(recovery_prompt),
+                        len(recovery_plugin_context),
+                        primary_agent_error or "empty primary result",
+                    )
+                    try:
+                        issues = await _invoke_stage_1_batch_llm(
+                            llm,
+                            recovery_prompt,
+                            recovery_paths,
+                            label="agentic missing-path recovery",
+                            agent_service=agent_service,
+                            event_callback=event_callback,
+                            agent_allowed_tool_names=agent_tool_names,
+                            agent_max_steps=STAGE1_AGENT_MAX_STEPS,
+                            agent_phase="missing_path_recovery",
+                            agent_complete_current_source_paths=tuple(sorted(
+                                recovery_material.complete_current_file_paths
+                            )),
+                            agent_visible_evidence_by_id=recovery_visible_evidence,
+                            rag_state=rag_state,
+                            request=request,
+                            invocation_trace=invocation_trace,
+                            agent_context_holder=recovery_context_holder,
+                            agent_telemetry=agent_telemetry,
+                            review_accumulator=review_accumulator,
+                            fail_closed_agent=True,
+                        )
+                    except Exception as recovery_error:
+                        raise RuntimeError(
+                            "Local-only Stage 1 failed after one bounded "
+                            "repository-agent recovery for missing paths: "
+                            + ", ".join(recovery_paths)
+                        ) from recovery_error
+                    if issues is None or review_accumulator.missing_paths():
+                        raise RuntimeError(
+                            "Local-only Stage 1 repository-agent recovery returned "
+                            "incomplete coverage; direct output recovery is disabled"
+                        )
+                else:
+                    recovery_paths = review_accumulator.missing_paths()
+                    logger.info(
+                        "Stage 1 structured response was unusable for %s evidence "
+                        "shard %d/%d; retrying once as a reasoning-free direct "
+                        "output request",
+                        recovery_paths,
+                        invocation_index,
+                        len(invocations),
+                    )
+                    recovery_prompt = (
+                        await prepare_direct_fallback_prompt(recovery_paths)
+                    ).prompt
+                    issues = await _invoke_stage_1_batch_llm(
+                        retry_llm,
+                        invocation_prompt,
+                        recovery_paths,
+                        label="direct-output recovery",
+                        force_unstructured=True,
+                        event_callback=event_callback,
+                        direct_fallback_prompt=recovery_prompt,
+                        invocation_trace=invocation_trace,
+                        agent_telemetry=agent_telemetry,
+                        review_accumulator=review_accumulator,
+                    )
+            if issues is None:
+                logger.debug(
+                    "Batch review parse failure for %s evidence shard %d/%d. "
+                    "The batch will fail so missing results cannot be published "
+                    "as a clean review.",
+                    batch_file_paths,
+                    invocation_index,
+                    len(invocations),
+                )
+                raise RuntimeError(
+                    "Stage 1 batch produced no valid result after all configured "
+                    "attempts: " + ", ".join(batch_file_paths)
+                )
+        except Exception as error:
+            retain_completed_reviews()
+            if review_accumulator.reviews_by_path or all_issues:
+                logger.warning("Stage 1 retained completed file reviews after batch failure: completed=%s missing=%s",
+                               list(review_accumulator.reviews_by_path), review_accumulator.missing_paths())
+                raise _PartialBatchReview(error, all_issues) from error
+            raise
+        if review_accumulator.reviews_by_path:
+            retain_completed_reviews()
         else:
             # Preserve compatibility with injected invocation doubles that
             # return issues directly rather than filling the accumulator.
@@ -3645,24 +3704,8 @@ async def _invoke_stage_1_batch_llm(
         structural_tools = STAGE1_STRUCTURAL_TOOL_NAMES.intersection(
             resolved_agent_tools
         )
-        initial_required_tool_name = (
-            STAGE1_MINIMAL_REVIEW_CONTEXT_TOOL_NAME
-            if (
-                agent_phase == "primary"
-                and STAGE1_MINIMAL_REVIEW_CONTEXT_TOOL_NAME
-                in structural_tools
-            )
-            else (
-                STAGE1_REVIEW_CONTEXT_TOOL_NAME
-                if (
-                    agent_phase == "primary"
-                    and STAGE1_REVIEW_CONTEXT_TOOL_NAME in structural_tools
-                )
-                else None
-            )
-        )
         agent_started_at = (
-            agent_telemetry.begin_agent(initial_required_tool_name)
+            agent_telemetry.begin_agent(None)
             if agent_telemetry is not None
             else time.monotonic()
         )
@@ -3682,7 +3725,7 @@ async def _invoke_stage_1_batch_llm(
                 if structural_tools and relation_briefing_loaded
                 else (
                     "The host has sealed one exact proposed-tree generation. "
-                    "Begin with the required getMinimalReviewContext call, use "
+                    "Choose a focused lookup for an unanswered question, use "
                     "its bounded exact source directly, and follow only the "
                     "smallest graph continuation needed for this batch. "
                     if structural_tools
@@ -3705,6 +3748,11 @@ async def _invoke_stage_1_batch_llm(
                 "the prompt's diff/current content remains authoritative for "
                 "every PR-modified path. "
             )
+            if structural_tools != STAGE1_STRUCTURAL_TOOL_NAMES:
+                source_authority_instruction = (
+                    "Use exact proposed-tree source already shown. A branch-only read is target-side evidence. "
+                    "If needed, use a tool in this request's live inventory. "
+                )
             runtime_instruction = (
                 "Use runVerificationCheck only for a concrete hypothesis and a named "
                 "host-configured check from the tool description. Checks run in a "
@@ -3727,11 +3775,16 @@ async def _invoke_stage_1_batch_llm(
                         if normalize_repository_path(path)
                     })),
                 }
+            if "searchReviewSource" in resolved_agent_tools and request is not None:
+                tool_argument_bindings["searchReviewSource"] = {
+                    "workspace": request.projectVcsWorkspace, "repoSlug": request.projectVcsRepoSlug,
+                }
+                exploration_instruction += " Use searchReviewSource for literal config keys, flags, tests or documentation. Follow its coverage and open the deciding source range."
             execution = await agent_service.execute(AgentExecutionRequest(
                 prompt=prompt,
                 allowed_tool_names=resolved_agent_tools,
                 max_steps=agent_max_steps or STAGE1_AGENT_MAX_STEPS,
-                reasoning_effort=ReasoningEffort.MEDIUM,
+                reasoning_effort=analytical_effort(llm, ReasoningEffort.MEDIUM),
                 max_output_tokens=review_output_token_limit(llm, STAGE1_AGENT_MAX_OUTPUT_TOKENS),
                 timeout_seconds=STAGE1_AGENT_TIMEOUT_SECONDS,
                 # Bind the complete batch schema inside the agent graph so the
@@ -3739,6 +3792,11 @@ async def _invoke_stage_1_batch_llm(
                 # separate post-formatting model call.
                 output_schema=FileReviewBatchOutput.for_paths(batch_file_paths),
                 additional_instructions=(
+                    "Use the scan's reviewQuestions for these files as leads. Check the stated case against the proposed "
+                    "implementation and its callers or documented contract. Report a finding only when the evidence "
+                    "supports it. Also investigate independent failures the scan did not identify. "
+                    "Trace each changed behavior from its entry point to its observable result and check its callers, "
+                    "tests and documented contract where relevant. Execute any needed lookup as a tool call. "
                     "State the concrete fact each retrieval must resolve. After an empty "
                     "or unavailable result, change the target or use exact source instead "
                     "of repeating the same question. Record remaining facts as evidenceGaps; "
@@ -3756,7 +3814,6 @@ async def _invoke_stage_1_batch_llm(
                     "phase": agent_phase,
                     "batchPaths": tuple(batch_file_paths),
                 },
-                initial_required_tool_name=initial_required_tool_name,
                 tool_argument_bindings=tool_argument_bindings,
             ))
             tool_events = tuple(getattr(execution, "tool_events", ()) or ())

@@ -5,8 +5,18 @@ These Pydantic models are used with MCPAgent's output_schema parameter
 to ensure structured JSON output from the LLM.
 """
 
-from typing import Literal, Optional, List, Union
-from pydantic import BaseModel, Field, field_validator
+from typing import Annotated, Literal, Optional, List, Union
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
+
+
+def _causal_line(value):
+    try:
+        return int(value) if not isinstance(value, bool) and int(value) > 0 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+CausalLine = Annotated[Optional[int], BeforeValidator(_causal_line)]
 
 
 class CodeReviewIssue(BaseModel):
@@ -78,7 +88,8 @@ class CodeReviewIssue(BaseModel):
     resolvedInCommit: Optional[str] = Field(default=None, description="Commit hash where the issue was resolved")
     # Additional fields preserved from previous issues during reconciliation
     visibility: Optional[str] = Field(default=None, description="Issue visibility status")
-    codeSnippet: str = Field(default="", description="CRITICAL — PRIMARY ANCHORING MECHANISM FOR NEW FINDINGS: exact source code copied VERBATIM from a reviewable changed hunk; use removed BASE-side source only for whole-file deletions and report the regression caused by removal. Full-file and retrieved code outside the hunk is supporting context, not a valid new-finding anchor. New findings without an in-hunk anchor are discarded. An exact matched historical issue with isResolved=true may preserve its previous snippet or leave this empty when the fixed line is gone.")
+    codeSnippet: str = Field(default="", description="Verbatim annotation source for NEW FINDINGS. For an unchanged consequence in the same changed file, supply causalChangedLine and explain the connection. Whole-file deletions use BASE source. A matched historical issue with isResolved=true may retain its original snippet.")
+    causalChangedLine: CausalLine = Field(default=None, description="HEAD line of the added or modified line causing a defect at an unchanged annotation in this file.")
     hypothesis: str = Field(
         default="",
         description="Concrete failure hypothesis: the trigger, violated behavior and observable impact. Do not claim certainty from another model's agreement.",

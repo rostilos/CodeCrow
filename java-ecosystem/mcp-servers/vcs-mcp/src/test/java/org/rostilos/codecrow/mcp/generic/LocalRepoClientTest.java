@@ -74,6 +74,31 @@ class LocalRepoClientTest {
         }
     }
 
+    @Test
+    void literalSearchUsesOnlyTheScopedProposedTreeAndContinuesAtTheNextMatch() throws Exception {
+        Path overlay = repository.resolve("overlay");
+        Files.createDirectories(overlay.resolve("files"));
+        Files.writeString(repository.resolve("changed.txt"), "target only");
+        Files.writeString(repository.resolve("deleted.txt"), "needle");
+        Files.writeString(overlay.resolve("files/changed.txt"), "needle\n".repeat(21));
+        Files.writeString(overlay.resolve("manifest.json"), """
+                {"changedFiles":["changed.txt","missing.txt"],"deletedFiles":["deleted.txt"],
+                 "targetRevision":"sha","targetFiles":["changed.txt","deleted.txt"]}
+                """);
+        var remote = mock(VcsMcpClient.class);
+        var local = new LocalRepoClient(remote, repository.toString(), "team", "repo", "main", "sha", overlay.toString());
+        var first = local.searchReviewSource("team", "repo", "needle", null, null, null);
+        assertThat((java.util.List<?>) first.get("matches")).hasSize(20);
+        assertThat(first.get("next")).isEqualTo(Map.of("fromPath", "changed.txt", "fromLine", 21));
+        var last = local.searchReviewSource("team", "repo", "needle", null, "changed.txt", 21);
+        assertThat(last.get("matches")).isEqualTo(java.util.List.of(Map.of("path", "changed.txt", "line", 21, "excerpt", "needle")));
+        assertThat(last.get("missingPaths")).isEqualTo(java.util.List.of("missing.txt"));
+        assertThat(last.get("coverage")).isEqualTo("partial_page");
+        assertThatThrownBy(() -> local.searchReviewSource("other", "repo", "needle", null, null, null))
+                .isInstanceOf(IOException.class);
+        verifyNoInteractions(remote);
+    }
+
     @TempDir
     Path repository;
 

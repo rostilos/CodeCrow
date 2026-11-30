@@ -14,10 +14,14 @@ We mock these at the sys.modules level so that pure-logic modules
 and tested without installing the entire LangChain / LLM stack.
 """
 
+import os
 import sys
 from types import SimpleNamespace
 from typing import TypedDict
 from unittest.mock import MagicMock
+
+# Unit fixtures must not inherit the operator configuration copied by the production build.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from pydantic import BaseModel
 

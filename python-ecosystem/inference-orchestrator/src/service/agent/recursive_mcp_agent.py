@@ -1,4 +1,5 @@
 """MCP agent variant with bounded exploration and structured completion."""
+from llm.reasoning_policy import ReasoningEffort, reasoning_request_kwargs
 from service.review.execution_scheduler import invoke_review_model
 from service.review.inference_usage import record_compute_decision
 
@@ -391,10 +392,12 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
             *,
             exploration_model_calls: int,
             structured_output: bool = False,
+            terminal_effort: ReasoningEffort | None = None,
     ):
         super().__init__()
         self._exploration_model_calls = exploration_model_calls
         self._structured_output = structured_output
+        self._terminal_effort = terminal_effort
         self._max_model_calls = agent_model_call_limit(
             exploration_model_calls,
             structured_output=structured_output,
@@ -447,6 +450,8 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
                 return request
             return request.override(model_settings=model_settings)
 
+        if self._terminal_effort is not None:
+            model_settings.update(reasoning_request_kwargs(request.model, self._terminal_effort))
         if synthesis_start is None:
             synthesis_start = self._exploration_model_calls
         synthesis_attempt = completed_calls - synthesis_start + 1
@@ -674,10 +679,7 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
                 )
 
         if not isinstance(structured_response, BaseModel):
-            return cls._identify_noncompliant_free_form_response(
-                response,
-                response_format,
-            )
+            return response
         if source_message is None:
             return response
 
@@ -699,63 +701,6 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
             result=[visible_message],
             structured_response=structured_response,
         )
-
-    @staticmethod
-    def _identify_noncompliant_free_form_response(
-            response: Any,
-            response_format: Any,
-    ) -> Any:
-        """Give a non-schema prose response an id so recovery can remove it."""
-        if not isinstance(response_format, ToolStrategy):
-            return response
-
-        def identify(message: AIMessage) -> AIMessage:
-            if (
-                message.id
-                or message.tool_calls
-                or message.invalid_tool_calls
-                or not extract_llm_response_text(message).strip()
-            ):
-                return message
-            return message.model_copy(update={
-                "id": f"codecrow-unstructured-response-{uuid4()}",
-            })
-
-        if _is_ai_message(response):
-            return identify(response)
-
-        result = list(getattr(response, "result", ()) or ())
-        for index in range(len(result) - 1, -1, -1):
-            if not _is_ai_message(result[index]):
-                continue
-            identified = identify(result[index])
-            if identified is result[index]:
-                return response
-            result[index] = identified
-            return ModelResponse(
-                result=result,
-                structured_response=getattr(
-                    response,
-                    "structured_response",
-                    None,
-                ),
-            )
-        return response
-
-    @staticmethod
-    def _noncompliant_free_form_removal(
-            message: Any,
-    ) -> RemoveMessage | None:
-        """Remove only prose that ignored an active structured response."""
-        if (
-            not _is_ai_message(message)
-            or not message.id
-            or message.tool_calls
-            or message.invalid_tool_calls
-            or not extract_llm_response_text(message).strip()
-        ):
-            return None
-        return RemoveMessage(id=message.id)
 
     def wrap_model_call(
             self,
@@ -799,12 +744,17 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
             synthesis_start = self._exploration_model_calls
 
         if synthesis_start is None:
-            exploration_finished = (
-                completed_calls >= self._exploration_model_calls
-                or not latest_tool_calls
-            )
-            if not exploration_finished:
-                return None
+            if completed_calls < self._exploration_model_calls:
+                if latest_tool_calls:
+                    return None
+                if latest_message is not None and extract_llm_response_text(latest_message).strip():
+                    record_compute_decision("agent_exploration_continuation", completedCalls=completed_calls)
+                    logger.info("Continuing the same MCP exploration after a prose-only turn: model_call=%d/%d",
+                                completed_calls, self._max_model_calls)
+                    return {
+                        "messages": [{"role": "user", "content": "Continue this review. Execute the next repository lookup you need as a tool call, or return the structured review now if the evidence is sufficient."}],
+                        "jump_to": "model",
+                    }
 
             # Keep the phase transition in graph state rather than mutable
             # middleware fields. Each prompt agent can therefore finish early,
@@ -825,11 +775,6 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
                 completed_calls + 1,
                 self._max_model_calls,
             )
-            removal = self._noncompliant_free_form_removal(latest_message)
-            if removal is not None:
-                # The discarded prose must not anchor the schema recovery turn.
-                # Prompt and repository tool results remain in the transcript.
-                transition["messages"] = [removal]
             transition["jump_to"] = "model"
             return transition
 
@@ -846,10 +791,7 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
                 self._max_model_calls,
             )
             retry: dict[str, Any] = {"jump_to": "model"}
-            removal = self._noncompliant_free_form_removal(latest_message)
-            if removal is not None:
-                retry["messages"] = [removal]
-            elif latest_tool_calls:
+            if latest_tool_calls:
                 # A declined tool call still needs a result before the correction turn.
                 validation_error = (getattr(latest_message, "response_metadata", {}) or {}).get(
                     "codecrow_schema_validation_error"
@@ -961,6 +903,7 @@ class RecursiveMCPAgent(MCPAgent):
         final_response_middleware = FinalResponseReserveMiddleware(
             exploration_model_calls=self.max_steps,
             structured_output=structured_output,
+            terminal_effort=ReasoningEffort.LOW if getattr(self, "_usage_stage", "") == "stage_1" else None,
         )
         middleware.append(final_response_middleware)
         if self._initial_required_tool_name:

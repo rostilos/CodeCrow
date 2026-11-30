@@ -416,3 +416,17 @@ async def test_internal_usage_remains_available_when_customer_usage_events_are_d
             record_model_response({"usage_metadata": {"input_tokens": 19, "output_tokens": 4}})
         assert current_inference_usage()["stages"]["discovery"]["observedInputTokens"] == 19
     assert all("inferenceUsage" not in event and event.get("state") != "inference_usage" for event in events)
+
+def test_specialist_only_reopens_the_question_reported_by_the_core_batch(monkeypatch):
+    from model.multi_stage import SpecialistQuestion
+    from service.review.orchestrator.specialist_discovery import select_specialist_batches
+    monkeypatch.setenv("REVIEW_SPECIALISTS_ENABLED", "true")
+    file = SimpleNamespace(path="app", focus_areas=["security", "async"], risk_level="HIGH")
+    item = {"file": file, "_specialist_questions": []}
+    prepared = SimpleNamespace(diff_by_path={"app": SimpleNamespace(content="+async delete")})
+    assert select_specialist_batches([[item]], prepared, 2) == []
+    item["_specialist_questions"] = [SpecialistQuestion(category="state_integrity", question="Which write survives the rollback?")]
+    resolved_item = {"file": SimpleNamespace(path="already-reviewed"), "_specialist_questions": []}
+    [(specialist, batch)] = select_specialist_batches([[resolved_item, item]], prepared, 2)
+    assert specialist.questions == ("app: Which write survives the rollback?",)
+    assert batch == [item] and specialist.name == "state_integrity"

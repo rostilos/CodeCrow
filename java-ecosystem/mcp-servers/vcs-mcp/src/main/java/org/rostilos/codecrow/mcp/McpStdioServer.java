@@ -635,6 +635,15 @@ public class McpStdioServer {
                 getBranchFileContentSchema
         ));
 
+        tools.add(new Tool("searchReviewSource",
+                "Find a case-sensitive literal in permitted proposed-tree text. Use prefix to focus on a path. "
+                        + "Follow next for another page; missingPaths and unknown target inventory indicate gaps.",
+                """
+                {"type":"object","properties":{"workspace":{"type":"string"},"repoSlug":{"type":"string"},
+                 "literal":{"type":"string"},"prefix":{"type":"string"},"fromPath":{"type":"string"},
+                 "fromLine":{"type":"integer","minimum":1}},"required":["workspace","repoSlug","literal"]}
+                """));
+
         String getReviewFileContentSchema = """
                 {
                   "type": "object",

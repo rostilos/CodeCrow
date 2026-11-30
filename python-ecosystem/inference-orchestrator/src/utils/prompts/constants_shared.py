@@ -19,7 +19,7 @@ Available issue categories (use EXACTLY one of these values):
 CAUSAL_ANCHOR_INSTRUCTIONS = """
 CAUSAL ANCHORING:
 - Anchor file/primary_file, line and codeSnippet to the changed cause in a visible reviewable PR diff hunk when the cause is a changed line. Cite unchanged downstream consequences in reason/evidence and relatedLocations.
-- Incompleteness-of-change findings are in scope: when a change in one hunk requires a matching update elsewhere in the same changed file (a caller the diff did not update, a validation the new path bypasses, a sibling function that now uses a stale constant or contract, a test that no longer exercises the new behavior), anchor to the exact current-source line of the un-updated code in that changed file and name the hunk that required the update in reason. The codeSnippet must still be an exact verbatim line from that file's visible current source.
+- For an incompleteness-of-change in the same changed file, quote the exact un-updated current-source line and supply causalChangedLine. Explain how the change broke that consumer. Unrelated source cannot be the annotation anchor.
 - For partial deletions, copy an exact surviving current-source line at the removal boundary inside that hunk and explain the removed behavior's causal link. Never substitute an unrelated nearby line.
 """
 

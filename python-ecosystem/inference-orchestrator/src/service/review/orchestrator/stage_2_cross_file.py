@@ -48,7 +48,7 @@ from service.review.orchestrator.stage_2_semantic_packets import (
     _stage_2_input_token_budget,
     build_stage_2_prompts,
 )
-from llm.reasoning_policy import ReasoningEffort, reasoning_request_kwargs, review_output_token_limit
+from llm.reasoning_policy import ReasoningEffort, analytical_effort, reasoning_request_kwargs, review_output_token_limit
 
 logger = logging.getLogger(__name__)
 
@@ -357,13 +357,14 @@ async def _invoke_stage_2_llm(
     force_unstructured: bool = False,
 ) -> Optional[CrossFileAnalysisResult]:
     output_token_limit = review_output_token_limit(llm, STAGE2_MAX_OUTPUT_TOKENS)
+    effort = ReasoningEffort.NONE if force_unstructured else analytical_effort(llm, ReasoningEffort.LOW)
     if supports_structured_output(llm) and not force_unstructured:
         try:
             invocation = await invoke_structured_output(
                 llm,
                 prompt,
                 CrossFileAnalysisResult,
-                effort=ReasoningEffort.LOW,
+                effort=effort,
                 label=f"stage-2-{label}",
                 max_tokens=output_token_limit,
             )
@@ -391,12 +392,7 @@ async def _invoke_stage_2_llm(
         response = await invoke_review_model("stage_2_cross_file", llm.ainvoke,
             prompt,
             **output_token_request_kwargs(llm, output_token_limit),
-            **reasoning_request_kwargs(
-                llm,
-                ReasoningEffort.NONE
-                if force_unstructured
-                else ReasoningEffort.LOW,
-            ),
+            **reasoning_request_kwargs(llm, effort),
         )
         content = extract_llm_response_text(response)
         if not content.strip():

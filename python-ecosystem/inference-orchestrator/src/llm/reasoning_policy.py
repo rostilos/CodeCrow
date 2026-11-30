@@ -17,6 +17,19 @@ class ReasoningEffort(str, Enum):
     HIGH = "high"
 
 
+def analytical_effort(llm: Any, default: ReasoningEffort) -> ReasoningEffort:
+    """Honor the connection's effort for substantive review work."""
+    delegate = unwrap_llm_delegate(llm)
+    body = getattr(delegate, "extra_body", None)
+    reasoning = body.get("reasoning") if isinstance(body, Mapping) else None
+    value = reasoning.get("effort") if isinstance(reasoning, Mapping) else None
+    value = value or getattr(delegate, "reasoning_effort", None)
+    try:
+        return ReasoningEffort(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def stage_one_direct_effort(llm: Any) -> ReasoningEffort:
     """Keep DeepSeek V4.1 direct completion out of repeated deliberation."""
     delegate = unwrap_llm_delegate(llm)
@@ -28,17 +41,21 @@ def stage_one_direct_effort(llm: Any) -> ReasoningEffort:
 
 
 def reasoning_request_kwargs(llm: Any, effort: ReasoningEffort) -> dict[str, Any]:
-    """Return per-invocation OpenRouter reasoning parameters.
+    """Return the reasoning controls supported by the configured connection.
 
     LangChain's ``reasoning`` model field selects the Responses API. CodeCrow's
     OpenRouter integration uses Chat Completions, so the normalized OpenRouter
     object must travel through ``extra_body`` on the individual invocation.
-    Other providers are left untouched.
+    Compatible Chat Completions connections can opt in with reasoning_effort.
     """
-    if "ChatOpenRouter" not in llm_class_names(llm):
+    delegate = unwrap_llm_delegate(llm)
+    names = llm_class_names(llm)
+    if "ChatOpenRouter" not in names:
+        # Compatible endpoints opt in by configuring this field on the connection.
+        if "ChatOpenAI" in names and isinstance(getattr(delegate, "reasoning_effort", None), str):
+            return {"reasoning_effort": effort.value}
         return {}
 
-    delegate = unwrap_llm_delegate(llm)
     configured_body = getattr(delegate, "extra_body", None)
     extra_body = (
         dict(configured_body)

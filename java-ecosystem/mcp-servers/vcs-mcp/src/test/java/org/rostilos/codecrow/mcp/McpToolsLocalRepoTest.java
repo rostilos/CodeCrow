@@ -420,9 +420,8 @@ class McpToolsLocalRepoTest {
         Files.writeString(
                 repository.resolve("src/Changed.java"),
                 "line one\nline two\n");
-        Files.writeString(
-                repository.resolve("src/Related.java"),
-                "related source\n");
+        String relatedSource = "related source\n".repeat(2200) + "last line\n";
+        Files.writeString(repository.resolve("src/Related.java"), relatedSource);
         Path overlay = repository.resolve("review-overlay");
         Files.createDirectories(overlay.resolve("files/src"));
         Files.writeString(
@@ -486,7 +485,7 @@ class McpToolsLocalRepoTest {
                 .containsEntry("rangeAdjustment", "requested_start_beyond_eof")
                 .containsEntry("source", "review-overlay");
         assertThat(related)
-                .containsEntry("fileContent", "related source\n")
+                .containsEntry("fileContent", relatedSource)
                 .containsEntry("completeFile", true);
         verify(factory, never()).createClient();
     }

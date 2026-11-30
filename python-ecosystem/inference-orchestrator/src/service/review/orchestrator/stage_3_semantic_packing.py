@@ -1056,8 +1056,10 @@ def _build_stage_3_prompt_shards(
     issue_by_verification_id: Dict[str, CodeReviewIssue],
     token_budget: int,
     max_children: int = 4,
+    prior_support: Optional[dict] = None,
 ) -> List[_Stage3PromptShard]:
     """Return one full prompt or a bounded set of semantic child shards."""
+    prior_support = prior_support or {}
     complete_prompt = _render_complete_stage_3_prompt(
         context,
         plan_summary=complete_plan_summary,
@@ -1076,7 +1078,7 @@ def _build_stage_3_prompt_shards(
         return [_Stage3PromptShard(
             prompt=complete_prompt,
             record_keys=(),
-            verification_ids=tuple(issue_by_verification_id),
+            verification_ids=tuple(key for key in issue_by_verification_id if key not in prior_support),
             use_mcp_tools=complete_uses_mcp,
         )]
 
@@ -1092,8 +1094,8 @@ def _build_stage_3_prompt_shards(
             _Stage3SemanticRecord(
                 key=f"stage_1:{verification_id}",
                 section="issue",
-                value=_stage_3_verification_record(verification_id, issue),
-                verification_id=verification_id,
+                value=_stage_3_verification_record(verification_id, issue, prior_support.get(verification_id)),
+                verification_id="" if verification_id in prior_support else verification_id,
             )
             for verification_id, issue in issue_by_verification_id.items()
         ),

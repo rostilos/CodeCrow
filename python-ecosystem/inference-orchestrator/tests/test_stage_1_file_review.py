@@ -61,7 +61,6 @@ from service.review.candidate_ledger import CandidateEvidenceLedger
 from service.review.orchestrator.stage_1_tool_inventory import (
     STAGE1_BRANCH_FILE_TOOL_NAME,
     STAGE1_LEGACY_VCS_TOOL_NAMES,
-    STAGE1_MINIMAL_REVIEW_CONTEXT_TOOL_NAME,
     STAGE1_REVIEW_CONTEXT_TOOL_NAME,
     STAGE1_STRUCTURAL_TOOL_NAMES,
 )
@@ -873,7 +872,7 @@ class TestBatchReviewCoverage:
         assert issubclass(request.output_schema, FileReviewBatchOutput)
         assert request.output_schema.model_json_schema()['properties']['reviews']['required'] == ['src/a.py']
         assert request.metadata["batchPaths"] == ("src/a.py",)
-        assert request.initial_required_tool_name == "getMinimalReviewContext"
+        assert request.initial_required_tool_name is None
         expected_bindings = {
             tool_name: {"focusPaths": ("src/a.py",)}
             for tool_name in STAGE1_STRUCTURAL_TOOL_NAMES
@@ -3083,7 +3082,7 @@ class TestRenderedInputPacking:
         assert visible == {}
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_agentic_batch_requires_model_graph_without_host_prefetch(self):
+    async def test_agentic_batch_shares_host_briefing_with_prompt_and_ledger(self):
         path = "src/owner.py"
         direct_id = "relation:" + "3" * 64
         deep_id = "relation:" + "4" * 64
@@ -3216,22 +3215,22 @@ class TestRenderedInputPacking:
             )
 
         assert issues == []
-        rag_client.explore_review_context.assert_not_awaited()
+        rag_client.explore_review_context.assert_awaited_once()
         agent_call = invoke_review.await_args
         prompt = agent_call.args[1]
-        assert "RELATION-FIRST PROPOSED-TREE BRIEFING" not in prompt
-        assert '"hop":2' not in prompt
-        assert "tests/test_related.py" not in prompt
-        assert "return contract.check()" not in prompt
+        assert "RELATION-FIRST PROPOSED-TREE BRIEFING" in prompt
+        assert '"hop":2' in prompt
+        assert "tests/test_related.py" in prompt
+        assert "return contract.check()" in prompt
         assert "exploreReviewContext" in prompt
         assert STAGE1_REVIEW_CONTEXT_TOOL_NAME in (
             agent_call.kwargs["agent_allowed_tool_names"]
         )
-        assert agent_call.kwargs["agent_visible_evidence_by_id"] == {}
+        assert set(agent_call.kwargs["agent_visible_evidence_by_id"]) == {direct_id, deep_id}
         assert _estimated_prompt_tokens(prompt) <= _stage1_batch_token_limit(
             request
         )
-        assert rag_state.exact_evidence_by_id == {}
+        assert set(rag_state.exact_evidence_by_id) == {direct_id, deep_id}
         assert rag_state.deterministic_retrieval_states == []
         preparation = telemetry.payload()["generationPreparation"]
         assert preparation == {
@@ -3241,9 +3240,9 @@ class TestRenderedInputPacking:
             "error": None,
         }
         briefing_telemetry = telemetry.payload()["relationBriefing"]
-        assert briefing_telemetry["eligible"] is False
-        assert briefing_telemetry["attempted"] is False
-        assert briefing_telemetry["status"] == "not_eligible"
+        assert briefing_telemetry["eligible"] is True
+        assert briefing_telemetry["attempted"] is True
+        assert briefing_telemetry["status"] in {"ready", "complete", "partial", "bounded"}
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_generation_preparation_failure_falls_open_to_source_review(self):
@@ -3662,6 +3661,7 @@ class TestRenderedInputPacking:
         expected_bindings["getReviewFileContent"] = {
             "contextSuppliedPaths": expected_missing,
         }
+        expected_bindings["searchReviewSource"] = {"workspace": request.projectVcsWorkspace, "repoSlug": request.projectVcsRepoSlug}
         assert recovery_request.tool_argument_bindings == expected_bindings
         for index, path in enumerate(expected_missing, start=1):
             assert f"FILE #{index}: {path}" in recovery_request.prompt
@@ -3798,6 +3798,7 @@ class TestRenderedInputPacking:
         expected_bindings["getReviewFileContent"] = {
             "contextSuppliedPaths": expected_missing,
         }
+        expected_bindings["searchReviewSource"] = {"workspace": request.projectVcsWorkspace, "repoSlug": request.projectVcsRepoSlug}
         assert agent_service.requests[1].tool_argument_bindings == (
             expected_bindings
         )
@@ -3917,9 +3918,7 @@ class TestRenderedInputPacking:
         )
         assert len(agent_service.requests) == 1
         agent_request = agent_service.requests[0]
-        assert agent_request.initial_required_tool_name == (
-            STAGE1_MINIMAL_REVIEW_CONTEXT_TOOL_NAME
-        )
+        assert agent_request.initial_required_tool_name is None
         expected_bindings = {
             tool_name: {"focusPaths": (path,)}
             for tool_name in STAGE1_STRUCTURAL_TOOL_NAMES
@@ -3927,8 +3926,9 @@ class TestRenderedInputPacking:
         expected_bindings["getReviewFileContent"] = {
             "contextSuppliedPaths": (path,),
         }
+        expected_bindings["searchReviewSource"] = {"workspace": request.projectVcsWorkspace, "repoSlug": request.projectVcsRepoSlug}
         assert agent_request.tool_argument_bindings == expected_bindings
-        rag_client.explore_review_context.assert_not_awaited()
+        rag_client.explore_review_context.assert_awaited_once()
         assert events[-1]["state"] == "stage_1_agent_degraded"
         assert "already-retrieved exact proposed-tree context" in (
             events[-1]["message"]
@@ -4112,9 +4112,7 @@ class TestRenderedInputPacking:
                 STAGE1_BRANCH_FILE_TOOL_NAME,
             })
         )
-        assert agent_request.initial_required_tool_name == (
-            STAGE1_MINIMAL_REVIEW_CONTEXT_TOOL_NAME
-        )
+        assert agent_request.initial_required_tool_name is None
         expected_bindings = {
             tool_name: {"focusPaths": (path,)}
             for tool_name in STAGE1_STRUCTURAL_TOOL_NAMES
@@ -4122,6 +4120,7 @@ class TestRenderedInputPacking:
         expected_bindings["getReviewFileContent"] = {
             "contextSuppliedPaths": (path,),
         }
+        expected_bindings["searchReviewSource"] = {"workspace": request.projectVcsWorkspace, "repoSlug": request.projectVcsRepoSlug}
         assert agent_request.tool_argument_bindings == expected_bindings
 
     @pytest.mark.asyncio(loop_scope="function")
@@ -4623,7 +4622,9 @@ class TestStage1Scheduling:
         assert len(state.completed_unit_ids) == 3
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_failed_batch_retains_sibling_findings_and_incomplete_units(self):
+    @pytest.mark.parametrize("partial", [False, True])
+    async def test_failed_batch_retains_sibling_findings_and_incomplete_units(self, partial):
+        from service.review.orchestrator.stage_1_file_review import _PartialBatchReview
         files = [ReviewFile(path=f"src/f{i}.py", focus_areas=[], risk_level="MEDIUM") for i in range(2)]
         batches = [[{"file": file, "priority": "MEDIUM"}] for file in files]
         request = MagicMock(
@@ -4639,6 +4640,8 @@ class TestStage1Scheduling:
 
         async def fake_review(_llm, _request, batch, *_args, **_kwargs):
             if batch[0]["file"].path.endswith("f0.py"):
+                if partial:
+                    raise _PartialBatchReview(ValueError("provider timeout"), ["completed file finding"])
                 raise RuntimeError("provider timeout")
             await asyncio.sleep(0.1)
             return ["retained sibling finding"]
@@ -4657,7 +4660,7 @@ class TestStage1Scheduling:
                 plan=ReviewPlan(analysis_summary="x", file_groups=[], cross_file_concerns=[]),
                 rag_client=None, max_parallel=2, review_unit_state=state,
             )
-        assert issues == ["retained sibling finding"]
+        assert issues == (["completed file finding"] if partial else []) + ["retained sibling finding"]
         assert state.failed_batches == {1: "provider timeout"}
         assert len(state.completed_unit_ids) == 1
         with pytest.raises(RuntimeError, match="coverage is incomplete"):

@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Iterator
 
 from llm.provider_errors import is_quota_exhausted, rate_limit_retry_delay, RATE_LIMIT_MAX_RETRIES, RATE_LIMIT_MAX_WAIT_SECONDS
-from service.review.inference_usage import InferenceUsage, _ACTIVE_USAGE, _ACTIVE_CALL, record_model_response, record_compute_decision, usage_events_enabled
+from service.review.inference_usage import InferenceUsage, _SPECIALIST, _ACTIVE_USAGE, _ACTIVE_CALL, record_model_response, record_compute_decision, usage_events_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +237,8 @@ async def review_model_slot(stage: str):
         if waited:
             _capacity_event(execution, stage=stage, resource="model-call", acquired=True, wait_ms=wait_ms)
         outcome = "completed"
-        call = {"stage": stage, "outcome": "running", "queueWaitMs": wait_ms, "usage": None}
+        usage_stage = f"stage_1_specialist_{_SPECIALIST.get()}" if _SPECIALIST.get() else stage
+        call = {"stage": usage_stage, "outcome": "running", "queueWaitMs": wait_ms, "usage": None}
         usage = _ACTIVE_USAGE.get()
         if usage is not None:
             usage.calls.append(call)

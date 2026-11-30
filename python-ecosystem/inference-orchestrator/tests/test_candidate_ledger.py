@@ -806,3 +806,44 @@ def test_terminal_capture_accepts_deterministic_candidate_ledger():
     assert evidence["candidates"]["records"][0]["anchorHunkIds"] == [hunk_id]
     assert evidence["candidates"]["records"][0]["originalIssue"] == issue.model_dump(mode="json", by_alias=True)
     assert evidence["candidates"]["records"][0]["generationPromptHunkIds"] == [hunk_id]
+
+@pytest.mark.parametrize("snippet,causal,expected", [
+    ("stale_contract()", 1, True), ("stale_contract()", 10, False),
+    ("not_at_this_head()", 1, False), ("contract", 1, False),
+    ("duplicate()", 1, False),
+])
+def test_unchanged_consequence_requires_exact_source_and_owned_changed_line(snippet, causal, expected):
+    processed = DiffProcessor().process(TWO_HUNK_DIFF)
+    hunk = processed.files[0].review_hunks[0].id
+    request = _request()
+    request.enrichmentData = SimpleNamespace(fileContents=[SimpleNamespace(
+        path="src/app.py", skipped=False,
+        content="first_new()\nduplicate()\nstale_contract()\nduplicate()\n" + "\n" * 5 + "second_new()\n",
+    )])
+    candidate = _issue(snippet=snippet)
+    candidate.line = 3
+    candidate.causalChangedLine = causal
+    ledger = CandidateEvidenceLedger()
+    ledger.register(candidate, stage="stage_1", source_key="batch", review_unit_ids=["unit"],
+                    prompt_hunk_ids=[hunk], generation_prompt="source")
+    kept = apply_candidate_provenance_gate([candidate], request, processed, ledger, {hunk: {"unit"}})
+    assert bool(kept) is expected
+    if expected:
+        assert (candidate.line, candidate.codeSnippet, candidate.relatedLocations) == (1, "first_new()", ["src/app.py:3"])
+        assert ledger.record_for(candidate).anchor_hunk_ids == (hunk,)
+
+def test_verification_reuse_requires_identical_claim_revision_and_observed_source():
+    from service.review.candidate_ledger import generation_prompt_digest
+    candidate = _issue()
+    ledger = CandidateEvidenceLedger()
+    ledger.register(candidate, stage="stage_1", source_key="1", review_unit_ids=["unit"],
+                    prompt_hunk_ids=["h"], generation_prompt="local")
+    receipt = {"stage": "stage_1_verification", "completed": True, "verdict": "supported",
+               "supportingEvidence": [{"file": candidate.file}], "sourceDigests": {candidate.file: "digest"},
+               "assessedClaimDigest": generation_prompt_digest(candidate.model_dump_json()), "revision": "head"}
+    ledger.assess(candidate, receipt)
+    assert ledger.reusable_support(candidate, "head", lambda _: "digest") == receipt
+    assert ledger.reusable_support(candidate, "other", lambda _: "digest") is None
+    assert ledger.reusable_support(candidate, "head", lambda _: "stale") is None
+    candidate.reason += " Additional claim."
+    assert ledger.reusable_support(candidate, "head", lambda _: "digest") is None

@@ -14,7 +14,7 @@ from service.review.inference_usage import record_compute_decision
 _RETRIEVAL_TOOLS = frozenset({
     "getReviewFileContent", "getBranchFileContent", "getMinimalReviewContext",
     "exploreReviewContext", "getImpactRadius", "traverseCodeGraph", "queryCodeGraph",
-    "getStructuralUnit",
+    "getStructuralUnit", "searchReviewSource", "getDirectoryByPath",
 })
 
 
@@ -114,7 +114,7 @@ def observation_status(result: Any) -> str:
             return "unavailable"
         if payload.get("exists") is False:
             return "empty"
-        evidence_fields = ("nodes", "edges", "relations", "results", "sourceWindows", "fileContent", "content", "unit",
+        evidence_fields = ("matches", "directoryContent", "nodes", "edges", "relations", "results", "sourceWindows", "fileContent", "content", "unit",
                            "candidates", "ambiguousTargets")
         present = [payload[key] for key in evidence_fields if key in payload]
         evidence = payload.get("evidence")
@@ -141,6 +141,7 @@ class EvidenceAcquisitionMiddleware(AgentMiddleware):
     def __init__(self):
         super().__init__()
         self._cache: dict[str, Any] = {}
+        self._first_source_seen = False
 
     def _prepare_model_request(self, request: Any) -> Any:
         messages, diagnostics = compact_evidence_messages(request.messages)
@@ -168,6 +169,14 @@ class EvidenceAcquisitionMiddleware(AgentMiddleware):
             result = ToolMessage(content=json.dumps({"status": "unavailable", "reason": type(error).__name__, "unresolvedEvidenceGap": gap}),
                                  tool_call_id=call.get("id") or "evidence-recovery", name=name)
         status = observation_status(result)
+        if not self._first_source_seen and status == "acquired":
+            payload = evidence_payload(result)
+            if isinstance(payload, Mapping):
+                body = payload.get("context", payload)
+                if isinstance(body, Mapping) and (body.get("fileContent") or body.get("sourceWindows")
+                        or body.get("matches") or body.get("sourceEvidence") and body.get("unit")):
+                    self._first_source_seen = True
+                    record_compute_decision("first_source_hit", tool=name, uniqueEarlierRequests=len(self._cache))
         if not cached:
             self._cache[fingerprint] = result
         record_compute_decision("evidence_acquisition", tool=name,

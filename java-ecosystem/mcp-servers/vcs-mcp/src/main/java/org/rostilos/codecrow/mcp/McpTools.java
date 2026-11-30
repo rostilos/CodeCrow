@@ -185,6 +185,20 @@ public class McpTools {
                         integerArgument(arguments.get("startLine")),
                         integerArgument(arguments.get("endLine"))
                 );
+            case "searchReviewSource":
+                try {
+                    String workspace = (String) arguments.get("workspace");
+                    String repo = (String) arguments.get("repoSlug");
+                    requireRequestRepository(workspace, repo);
+                    if (getVcsClient(true) instanceof LocalRepoClient local) {
+                        return local.searchReviewSource(workspace, repo, (String) arguments.get("literal"),
+                                (String) arguments.get("prefix"), (String) arguments.get("fromPath"),
+                                integerArgument(arguments.get("fromLine")));
+                    }
+                    return Map.of("error", "Request-bound proposed tree unavailable");
+                } catch (IOException failure) {
+                    return Map.of("error", failure.getMessage());
+                }
             case "getReviewFileContent":
                 return getReviewFileContent(
                         (String) arguments.get("workspace"),
@@ -436,7 +450,7 @@ public class McpTools {
             requireRequestRepository(workspace, repoSlug);
             if (RepositoryFileScope.excludes(filePath)) return Map.of("excluded", true, "reason", "file_scope");
             String fileContent = getVcsClient(true).getBranchFileContent(workspace, repoSlug, branch, filePath);
-            return formatFileContent(fileContent, filePath, startLine, endLine);
+            return formatFileContent(fileContent, startLine, endLine);
         } catch (IOException e) {
             return Map.of("error", "Failed to get branch file content: " + e.getMessage());
         }
@@ -488,7 +502,6 @@ public class McpTools {
             if (reviewFile.exists()) {
                 response.putAll(formatFileContent(
                         reviewFile.content(),
-                        reviewFile.filePath(),
                         startLine,
                         endLine));
             } else {
@@ -515,7 +528,6 @@ public class McpTools {
 
     private Map<String, Object> formatFileContent(
             String fileContent,
-            String filePath,
             Integer startLine,
             Integer endLine
     ) {
@@ -523,15 +535,10 @@ public class McpTools {
             return sourceWindow(fileContent, startLine, endLine);
         }
 
-        // Exploratory callers without an anchor retain the existing large-file
-        // safeguard. Review verification supplies an issue line and receives
-        // a bounded source window instead of this generic placeholder.
-        String filteredContent = largeContentFilter.filterFileContent(fileContent, filePath);
-        boolean completeFile = filteredContent != null
-                && !filteredContent.contains(LargeContentFilter.FILTERED_PLACEHOLDER);
+        boolean completeFile = fileContent != null;
         int totalLines = lineCount(fileContent);
         Map<String, Object> response = new LinkedHashMap<>();
-        response.put("fileContent", filteredContent != null ? filteredContent : "");
+        response.put("fileContent", completeFile ? fileContent : "");
         response.put("startLine", completeFile && totalLines > 0 ? 1 : 0);
         response.put("endLine", completeFile ? totalLines : 0);
         response.put("totalLines", totalLines);

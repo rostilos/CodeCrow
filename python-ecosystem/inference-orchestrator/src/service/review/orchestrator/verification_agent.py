@@ -18,7 +18,7 @@ except ModuleNotFoundError as exception:
         """Keep deterministic gates importable without optional agent tooling."""
         return function
 from model.output_schemas import CodeReviewIssue
-from service.review.candidate_ledger import CandidateEvidenceLedger
+from service.review.candidate_ledger import CandidateEvidenceLedger, generation_prompt_digest
 from service.review.inference_usage import record_compute_decision
 from service.review.execution_scheduler import optional_work_budget, optional_timeout_seconds, invoke_review_model
 from model.dtos import ReviewRequestDto
@@ -307,6 +307,7 @@ def _verification_record_text(
         f"Original ID: {_bounded_issue_field(issue, 'id', 300) or '(none)'}\n"
         f"File: {_bounded_issue_field(issue, 'file', 1000)}\n"
         f"Line: {_issue_field(issue, 'line')}\n"
+        f"Related locations: {getattr(issue, 'relatedLocations', []) or []}\n"
         f"Severity: {_bounded_issue_field(issue, 'severity', 40)}\n"
         f"Category: {_bounded_issue_field(issue, 'category', 100)}\n"
         f"Title: {_bounded_issue_field(issue, 'title', 400)}\n"
@@ -1012,6 +1013,7 @@ def canonicalize_prompt_visible_line_anchor(
     issue: CodeReviewIssue,
     processed_diff: Optional[ProcessedDiff],
     visible_hunk_ids: set[str],
+    request: Optional[ReviewRequestDto] = None,
 ) -> tuple[str, ...]:
     """Canonicalize a line anchor from exact prompt-visible diff data.
 
@@ -1023,6 +1025,33 @@ def canonicalize_prompt_visible_line_anchor(
     """
     if processed_diff is None or not visible_hunk_ids:
         return ()
+
+    # Keep the consequence as a verified related location and publish on the
+    # owned change, which also works for providers with diff-only comments.
+    causal_line = getattr(issue, "causalChangedLine", None)
+    if causal_line and causal_line != issue.line and request is not None:
+        file = _diff_file_for_path(processed_diff, issue.file)
+        source = _lookup_path_evidence(_complete_file_evidence(request), issue.file)
+        if file and file.change_type is not DiffChangeType.DELETED and isinstance(source, str):
+            snippet = issue.codeSnippet.strip()
+            locations = [number for number, line in enumerate(source.splitlines(), 1)
+                         if snippet and line.strip() == snippet]
+            if issue.line in locations or len(locations) == 1:
+                consequence = issue.line if issue.line in locations else locations[0]
+                for hunk in _reviewable_hunks(file):
+                    if hunk.id not in visible_hunk_ids:
+                        continue
+                    number = hunk.new_start
+                    for raw in hunk.content.splitlines()[1:]:
+                        if raw.startswith("+") and number == causal_line and raw[1:].strip():
+                            location = f"{file.path}:{consequence}"
+                            if location not in (issue.relatedLocations or []):
+                                issue.relatedLocations = [*(issue.relatedLocations or []), location]
+                            issue.reason += f"\n\nAffected source at {location}:\n{issue.codeSnippet}"
+                            issue.file, issue.line, issue.codeSnippet = file.path, number, raw[1:]
+                            return (hunk.id,)
+                        if raw.startswith((" ", "+")):
+                            number += 1
 
     existing_hunks = _anchor_reviewable_hunk_ids(issue, processed_diff, {})
     if existing_hunks:
@@ -1128,7 +1157,7 @@ def apply_candidate_provenance_gate(
             )
             record_rejection(record.stage, "unbound_review_unit")
             continue
-        canonicalize_prompt_visible_line_anchor(issue, processed_diff, set(record.prompt_hunk_ids))
+        canonicalize_prompt_visible_line_anchor(issue, processed_diff, set(record.prompt_hunk_ids), request=request)
         anchor_hunks = reviewable_hunk_ids_for_issue(
             issue,
             request,
@@ -1812,6 +1841,7 @@ async def run_verification_agent(
             for file in (processed_diff.files if processed_diff is not None else [])
         )
     }
+    assessed_source_hashes = {}
     enriched_paths = {normalize_repository_path(path) for path in full_file_contents}
     for path, content in (observed_file_contents or {}).items():
         if path not in enriched_paths:
@@ -1954,6 +1984,20 @@ async def run_verification_agent(
                 checked.update(stage="stage_1_verification", attempted=True, completed=True)
                 assessed_ids.add(assessment.issue_id)
                 if candidate_ledger is not None:
+                    revision = getattr(request, "currentCommitHash", None) or getattr(request, "commitHash", None)
+                    checked["revision"] = revision if isinstance(revision, str) else ""
+                    cited_paths = {}
+                    for citation in checked["supportingEvidence"]:
+                        path = citation["file"]
+                        source = full_file_contents.get(path)
+                        if citation["evidenceId"] or not isinstance(source, str):
+                            break
+                        if path not in assessed_source_hashes:
+                            assessed_source_hashes[path] = hashlib.sha256(source.encode()).hexdigest()
+                        cited_paths[path] = assessed_source_hashes[path]
+                    else:
+                        checked["sourceDigests"] = cited_paths
+                    checked["assessedClaimDigest"] = generation_prompt_digest(issue.model_dump_json())
                     candidate_ledger.assess(issue, checked)
                 if checked["verdict"] == "disproven":
                     ids_to_drop.add(assessment.issue_id)

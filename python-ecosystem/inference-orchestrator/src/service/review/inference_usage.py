@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import time
 import os
@@ -97,6 +98,18 @@ class InferenceUsage:
 
 _ACTIVE_USAGE: ContextVar[InferenceUsage | None] = ContextVar("review_inference_usage", default=None)
 _ACTIVE_CALL: ContextVar[dict | None] = ContextVar("review_inference_call", default=None)
+
+
+_SPECIALIST: ContextVar[str] = ContextVar("review_specialist", default="")
+
+
+@contextmanager
+def specialist_usage(name: str):
+    token = _SPECIALIST.set(name)
+    try:
+        yield
+    finally:
+        _SPECIALIST.reset(token)
 
 
 def record_model_response(response: Any) -> None:

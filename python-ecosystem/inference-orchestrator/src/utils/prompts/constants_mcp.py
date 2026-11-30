@@ -10,7 +10,7 @@ whether the host sealed the exact proposed-tree generation.
 
 - **getMinimalReviewContext(question, focusSymbols?, maxRelations?,
   detailLevel?, includeSource?, maxSourceWindows?, maxSourceCharacters?)** —
-  Required first call. Return an ultra-compact structural summary, bounded exact
+  Use for missing orientation. Returns an ultra-compact structural summary, bounded exact
   related-source windows, and suggested next graph calls for this host-bound batch.
 - **exploreReviewContext(question, focusSymbols?, maxRelations?,
   maxSourceWindows?, maxSourceCharacters?)** — Return the broader bounded
@@ -37,8 +37,7 @@ whether the host sealed the exact proposed-tree generation.
   content window; follow `unit.contentWindow.nextOffset` only when the omitted
   remainder is needed. When `sourceEvidence=false`, use the file tool for source.
 The host supplies the exact batch paths and proposed-tree repository binding to
-every structural tool; do not supply or guess them. The required minimal result
-is the orientation baseline: deepen from its named unit IDs, paths, or suggested
+every structural tool; do not supply or guess them. Use the host briefing or a minimal lookup for orientation. Deepen from its named unit IDs, paths, or suggested
 continuations. Prefer a precise query or unit lookup for a concrete gap; use broad
 exploration or traversal only when the compact result and a fixed relationship
 query are insufficient.
@@ -69,7 +68,7 @@ the supplied diff. Findings based only on source reads leave
 canonical `evidenceId`; never invent or transform an Evidence ID. Cite the exact
 returned path and lines in the reason. Finish the complete review required by the
 base prompt and return exactly one review object for every supplied file whether
-or not a graph continuation beyond the required compact call was needed.
+or not a graph continuation  was needed.
 
 TARGET BRANCH/REVISION REF: {target_branch}
 VCS WORKSPACE: {workspace}
@@ -86,7 +85,6 @@ that metadata exist.
 {branch_file_tool_section}
 {review_file_tool_section}
 
-getBranchFileContent represents the pre-change target snapshot.
 {review_source_authority} Findings based on a repository read leave
 `evidenceRefs` empty because a file read does not create a host Evidence ID.
 Cite the returned path and lines in the reason. After gathering any missing

@@ -6,6 +6,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import org.rostilos.codecrow.plugins.RepositoryFileScope;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -494,6 +497,66 @@ public final class LocalRepoClient implements VcsMcpClient {
                 getBranchFileContent(workspace, repoSlug, targetRef, normalizedPath));
     }
 
+    /** Search mounted bytes only. Missing archive members are explicit gaps. */
+    public Map<String, Object> searchReviewSource(String workspace, String repoSlug, String literal,
+                                                   String prefix, String fromPath, Integer fromLine) throws IOException {
+        if (!isRequestRepository(workspace, repoSlug) || reviewOverlay == null) {
+            throw new IOException("Request-bound proposed tree unavailable");
+        }
+        if (literal == null || literal.isBlank() || literal.contains("\n") || literal.contains("\r")) {
+            throw new IOException("Provide one nonblank, single-line literal");
+        }
+        boolean inventoryKnown = targetRevision != null && targetRevision.equals(reviewOverlay.targetRevision())
+                && reviewOverlay.targetFiles() != null;
+        var paths = new TreeSet<>(reviewOverlay.changedFiles());
+        if (inventoryKnown) paths.addAll(reviewOverlay.targetFiles());
+        paths.removeAll(reviewOverlay.deletedFiles());
+        var matches = new ArrayList<Map<String, Object>>();
+        var missing = new ArrayList<String>();
+        var result = new LinkedHashMap<String, Object>();
+        int scanned = 0;
+        for (String path : paths.tailSet(fromPath == null ? "" : fromPath)) {
+            if ((prefix != null && !path.startsWith(prefix)) || RepositoryFileScope.excludes(path)) continue;
+            if (scanned == 128) {
+                result.put("next", Map.of("fromPath", path, "fromLine", 1));
+                break;
+            }
+            scanned++;
+            try {
+                boolean changed = reviewOverlay.changedFiles().contains(path);
+                Path file = changed ? reviewOverlay.resolveFile(path) : resolveExistingPath(path);
+                Path root = changed ? reviewOverlay.realFilesRoot() : realRepoRoot;
+                if (!file.equals(root.resolve(path)) || !Files.isRegularFile(file)) {
+                    throw new IOException("Regular source unavailable");
+                }
+                try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                    int number = 0;
+                    for (String line; (line = reader.readLine()) != null;) {
+                        number++;
+                        if (path.equals(fromPath) && fromLine != null && number < fromLine) continue;
+                        int at = line.indexOf(literal);
+                        if (at < 0) continue;
+                        if (matches.size() == 20) {
+                            result.put("next", Map.of("fromPath", path, "fromLine", number));
+                            break;
+                        }
+                        matches.add(Map.of("path", path, "line", number,
+                                "excerpt", line.substring(Math.max(0, at - 100), Math.min(line.length(), at + literal.length() + 100))));
+                    }
+                }
+            } catch (IOException unavailable) {
+                missing.add(path);
+            }
+            if (result.containsKey("next")) break;
+        }
+        result.put("matches", matches);
+        result.put("missingPaths", missing);
+        result.put("targetInventoryKnown", inventoryKnown);
+        result.put("filesExamined", scanned);
+        result.put("coverage", inventoryKnown && missing.isEmpty() ? "complete_page" : "partial_page");
+        return result;
+    }
+
     private String targetFallbackRef() {
         return targetRevision != null && !targetRevision.isBlank()
                 ? targetRevision
@@ -624,6 +687,10 @@ public final class LocalRepoClient implements VcsMcpClient {
         }
 
         private String readFile(String normalizedPath) throws IOException {
+            return Files.readString(resolveFile(normalizedPath), StandardCharsets.UTF_8);
+        }
+
+        private Path resolveFile(String normalizedPath) throws IOException {
             Path candidate = filesRoot.resolve(normalizedPath).normalize();
             if (!candidate.startsWith(filesRoot)) {
                 throw new IOException("Repository path escapes the request-scoped tree: " + normalizedPath);
@@ -638,7 +705,7 @@ public final class LocalRepoClient implements VcsMcpClient {
             if (!Files.isRegularFile(realCandidate)) {
                 throw new IOException("Proposed-tree path is not a file: " + normalizedPath);
             }
-            return Files.readString(realCandidate, StandardCharsets.UTF_8);
+            return realCandidate;
         }
     }
 

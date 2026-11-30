@@ -35,7 +35,7 @@ def test_aggregation_preserves_legacy_helper_imports() -> None:
 
 @pytest.mark.asyncio(loop_scope="function")
 @pytest.mark.parametrize("model_name,configured,expected", [
-    ("other", None, 16_384),
+    ("other", None, 131_072),
     ("deepseek/deepseek-v4.1-flash-1017", None, 131_072),
     ("deepseek/deepseek-v4.1-flash-1017", 262_144, 262_144),
 ])

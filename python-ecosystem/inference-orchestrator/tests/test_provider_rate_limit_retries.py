@@ -52,14 +52,14 @@ async def test_rejections_back_off_release_capacity_and_count_every_attempt(monk
 
 
 @pytest.mark.asyncio
-async def test_exhaustion_is_four_total_requests_and_cannot_enter_fallback(monkeypatch):
+async def test_exhaustion_is_seven_total_requests_and_cannot_enter_fallback(monkeypatch):
     sleep = AsyncMock()
     monkeypatch.setattr(scheduler.asyncio, "sleep", sleep)
     invoke = AsyncMock(side_effect=rejection())
     with pytest.raises(RateLimitError) as caught:
         await scheduler.invoke_review_model("review", invoke, "prompt")
-    assert invoke.await_count == 4
-    assert [call.args[0] for call in sleep.await_args_list] == [5, 10, 20]
+    assert invoke.await_count == 7
+    assert [call.args[0] for call in sleep.await_args_list] == [5, 10, 20, 40, 80, 160]
     with pytest.raises(RateLimitError):
         raise_if_outcome_unknown(caught.value)
 
@@ -112,7 +112,7 @@ def test_retry_after_http_date_and_invalid_values(monkeypatch):
     assert rate_limit_retry_delay(rejection(headers={"retry-after": formatdate(1045, usegmt=True)}), 0) == 45
     assert rate_limit_retry_delay(rejection(headers={"retry-after": "invalid"}), 1) == 10
     assert rate_limit_retry_delay(rejection(headers={"retry-after": "nan"}), 0) is None
-    assert rate_limit_retry_delay(rejection(headers={"retry-after": "61"}), 0) is None
+    assert rate_limit_retry_delay(rejection(headers={"retry-after": "181"}), 0) is None
 
 
 def test_google_rejection_code_and_wrapped_exhaustion():
@@ -135,20 +135,20 @@ async def test_nested_invocations_share_one_allowance(monkeypatch):
 
     with pytest.raises(RateLimitError):
         await scheduler.invoke_review_model("outer", wrapped, "prompt")
-    assert invoke.await_count == 4
+    assert invoke.await_count == 7
 
 
 def test_summary_budget_contains_provider_timeout_and_all_cooldowns(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER_TIMEOUT_SECONDS", "600")
-    assert scheduler.review_model_call_budget() == 780
+    assert scheduler.review_model_call_budget() == 2040
     wrapped = SimpleNamespace(__codecrow_delegate__=SimpleNamespace(request_timeout=900))
-    assert scheduler.review_model_call_budget(wrapped) == 1080
+    assert scheduler.review_model_call_budget(wrapped) == 2340
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["planner", "branch", "stage1_raw", "stage2_raw"])
 @pytest.mark.parametrize("error,attempts", [
-    (rejection(), 4),
+    (rejection(), 7),
     (rejection(headers={"retry-after": "3600"}), 1),
     (TimeoutError("response lost"), 1),
     (httpx.ReadError("disconnected"), 1),
