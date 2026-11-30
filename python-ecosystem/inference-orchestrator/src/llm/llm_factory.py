@@ -243,6 +243,48 @@ class ChatOpenRouter(ChatOpenAI):
         return _normalize_openrouter_chat_payload(payload)
 
 
+class ChatRunware(ChatOpenAI):
+    """Preserve reasoning returned by Chat Completions for later tool turns."""
+
+    stream_usage: bool = True
+
+    def _create_chat_result(self, response, generation_info=None):
+        result = super()._create_chat_result(response, generation_info)
+        choices = response["choices"] if isinstance(response, dict) else response.choices
+        for generation, choice in zip(result.generations, choices):
+            reasoning = (
+                choice["message"].get("reasoning_content")
+                if isinstance(choice, dict)
+                else getattr(choice.message, "reasoning_content", None)
+            )
+            if isinstance(reasoning, str):
+                generation.message.additional_kwargs["reasoning_content"] = reasoning
+        return result
+
+    def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation is None:
+            return None
+        if usage := chunk.get("usage"):
+            generation.message.response_metadata["token_usage"] = usage
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices")
+        if choices:
+            reasoning = (choices[0].get("delta") or {}).get("reasoning_content")
+            if isinstance(reasoning, str):
+                generation.message.additional_kwargs["reasoning_content"] = reasoning
+        return generation
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if payload.get("tools") and "messages" in payload:
+            for entry, message in zip(payload["messages"], self._convert_input(input_).to_messages()):
+                if entry["role"] == "assistant" and "reasoning_content" in message.additional_kwargs:
+                    entry["reasoning_content"] = message.additional_kwargs["reasoning_content"]
+        return payload
+
+
 def _parse_json_object(value: Optional[str], source_name: str) -> dict[str, Any]:
     if not value or not value.strip():
         return {}
@@ -1048,8 +1090,11 @@ class LLMFactory:
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
             # The endpoint's protocol controls also apply when configured as compatible.
-            if urlparse(base_url).hostname == "openrouter.ai":
+            hostname = urlparse(base_url).hostname
+            if hostname == "openrouter.ai":
                 chat_model = ChatOpenRouter
+            elif hostname == "api.runware.ai":
+                chat_model = ChatRunware
             elif _is_cloudflare_base_url(base_url):
                 chat_model = ChatCloudflareOpenAI
             else:

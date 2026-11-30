@@ -8,7 +8,7 @@ from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from llm.llm_factory import ChatOpenRouter, LLMFactory
+from llm.llm_factory import ChatOpenRouter, ChatRunware, LLMFactory
 from model.multi_stage import FileReviewBatchOutput
 from service.agent.recursive_mcp_agent import FinalResponseReserveMiddleware
 
@@ -17,11 +17,16 @@ def getReviewFileContent(filePath: str) -> str:
     """Read repository source."""
     raise AssertionError('Repository tools must not execute during finalization')
 
-async def exercise(model_type, correction):
+async def exercise(model_type, correction, base_url=None, streaming=False):
     requests = []
     async def respond(request):
         body = json.loads(request.content)
         requests.append(body)
+        if base_url:
+            assert str(request.url) == f'{base_url}/chat/completions'
+            assert request.headers['authorization'] == 'Bearer offline-test-key'
+            assert body['model'] == 'deepseek:v4@flash'
+            assert body['max_completion_tokens'] == 512
         if model_type is ChatOpenRouter:
             assert 'parallel_tool_calls' not in body
             assert body['provider'] == {'only': ['cloudflare', 'relace'], 'require_parameters': True}
@@ -37,21 +42,52 @@ async def exercise(model_type, correction):
         if len(requests) == 2:
             assert body['messages'][-1]['role'] == 'tool'
             assert body['messages'][-1]['tool_call_id'] == 'call-1'
+            if base_url:
+                assert body['messages'][-2]['reasoning_content'] == 'continue the tool turn'
             if correction == 'schema':
                 feedback = body['messages'][-1]['content']
                 assert 'schema validation' in feedback
                 assert 'analysis_summary' in feedback
                 assert 'Preserve the review findings' in feedback
                 assert 'was not executed' not in feedback
-        return httpx.Response(200, json={'id': 'offline', 'object': 'chat.completion', 'model': 'offline', 'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': {'role': 'assistant', 'content': None, 'tool_calls': [{'id': f'call-{len(requests)}', 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]}}], 'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}})
+        tool_call = {'id': f'call-{len(requests)}', 'type': 'function',
+                     'function': {'name': name, 'arguments': json.dumps(args)}}
+        message = {'role': 'assistant', 'content': None, 'tool_calls': [tool_call]}
+        if base_url:
+            message['reasoning_content'] = 'continue the tool turn'
+        if streaming:
+            assert body['stream'] is True
+            assert body['stream_options'] == {'include_usage': True}
+            tool_call['index'] = 0
+            chunk = {'id': 'offline', 'object': 'chat.completion.chunk', 'created': 0, 'model': 'offline',
+                     'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'delta': message}]}
+            usage = {**chunk, 'choices': [], 'usage': {
+                'prompt_tokens': 2, 'completion_tokens': 1, 'total_tokens': 3, 'cost': 0.0001}}
+            return httpx.Response(200, headers={'Content-Type': 'text/event-stream'},
+                                  text=f'data: {json.dumps(chunk)}\n\ndata: {json.dumps(usage)}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200, json={'id': 'offline', 'object': 'chat.completion', 'model': 'offline',
+            'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': message}],
+            'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}})
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         options = {'extra_body': {'provider': {'only': ['cloudflare', 'relace'], 'require_parameters': True}}} if model_type is ChatOpenRouter else {}
-        model = model_type(api_key='offline-test-key', model='offline', http_async_client=http, max_retries=0, **options)
+        if base_url:
+            with patch('llm.ssrf_safe_transport.create_ssrf_safe_http_client', return_value=None), \
+                 patch('llm.ssrf_safe_transport.create_ssrf_safe_async_http_client', return_value=http):
+                model = LLMFactory.create_llm('deepseek:v4@flash', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                                              ai_base_url=base_url, max_tokens=512)
+            assert isinstance(model, model_type)
+            model.streaming = streaming
+        else:
+            model = model_type(api_key='offline-test-key', model='offline', http_async_client=http, max_retries=0, **options)
         reserve = FinalResponseReserveMiddleware(exploration_model_calls=0, structured_output=True)
         graph = create_agent(model, tools=[getReviewFileContent], response_format=ToolStrategy(FileReviewBatchOutput), middleware=[reserve, ModelCallLimitMiddleware(run_limit=2, exit_behavior='error')])
         result = await graph.ainvoke({'messages': [('user', 'Review a.py')]})
         assert result['structured_response'].reviews[0].file == 'a.py'
         assert len(requests) == (2 if correction else 1)
+        if streaming:
+            messages = [message for message in result['messages'] if message.type == 'ai']
+            assert len(messages) == 2
+            assert all(message.response_metadata['token_usage']['cost'] == 0.0001 for message in messages)
 
 async def exercise_saved_context_description():
     from service.command.command_service import CommandService
@@ -152,7 +188,7 @@ async def exercise_compatible_recovery():
 
 async def exercise_lost_provider_response():
     from openai import APITimeoutError
-    for base_url in ('https://openrouter.ai/api/v1', 'https://api.openai.com/v1'):
+    for base_url in ('https://openrouter.ai/api/v1', 'https://api.openai.com/v1', 'https://api.runware.ai/v1'):
         requests = []
         def lost_response(request):
             requests.append(request)
@@ -211,6 +247,8 @@ async def main():
             await exercise(model_type, correction)
     await exercise_saved_context_description()
     await exercise_compatible_recovery()
+    for streaming in (False, True):
+        await exercise(ChatRunware, 'repository', 'https://api.runware.ai/v1', streaming=streaming)
     print('Real SDK terminal tools, normalization, correction and saved-context description passed; 0 network/model calls')
 
 asyncio.run(asyncio.wait_for(main(), timeout=15))
