@@ -59,42 +59,6 @@ public class JobController {
     }
 
     /**
-     * List all jobs for a workspace.
-     */
-    @GetMapping("/{workspaceSlug}/jobs")
-    public ResponseEntity<JobListResponse> listWorkspaceJobs(
-            @PathVariable String workspaceSlug,
-            @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "20") int size,
-            @RequestParam(required = false) JobStatus status,
-            @RequestParam(required = false) JobType type
-    ) {
-        Long workspaceId = workspaceService.getWorkspaceBySlug(workspaceSlug).getId();
-        Pageable pageable = PageRequest.of(page, size);
-
-        Page<Job> jobPage;
-        if (status != null) {
-            // When filtering by specific status, return exactly that (including SKIPPED)
-            jobPage = jobService.findByWorkspaceId(workspaceId, pageable);
-        } else {
-            // Default: exclude SKIPPED jobs
-            jobPage = jobService.findByWorkspaceIdExcludeSkipped(workspaceId, pageable);
-        }
-
-        List<JobDTO> jobs = jobPage.getContent().stream()
-                .map(job -> JobDTO.from(job, jobLogRepository.countByJobId(job.getId())))
-                .toList();
-
-        return ResponseEntity.ok(new JobListResponse(
-                jobs,
-                page,
-                size,
-                jobPage.getTotalElements(),
-                jobPage.getTotalPages()
-        ));
-    }
-
-    /**
      * List all jobs for a project.
      */
     @GetMapping("/{workspaceSlug}/projects/{projectNamespace}/jobs")

@@ -31,7 +31,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @EnableJpaRepositories(basePackages = {
         "org.rostilos.codecrow.core.persistence.repository",
         "org.rostilos.codecrow.commitgraph.persistence",
-        "org.rostilos.codecrow.filecontent.persistence"
+        "org.rostilos.codecrow.filecontent.persistence",
+        "org.rostilos.codecrow.webserver.monitoring"
 })
 @EnableJpaAuditing
 @EnableAsync
