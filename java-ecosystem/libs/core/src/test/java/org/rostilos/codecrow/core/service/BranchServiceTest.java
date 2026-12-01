@@ -10,14 +10,18 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.branch.BranchIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
+import org.rostilos.codecrow.core.model.codeanalysis.IssueCategory;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchRepository;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
 
+import org.springframework.data.domain.PageRequest;
+
 import java.lang.reflect.Field;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -145,17 +149,16 @@ class BranchServiceTest {
         void shouldReturnStatsWhenBranchHasIssues() {
             Branch branch = createBranch(1L, "main");
 
-            List<BranchIssue> issues = List.of(
-                    createBranchIssue(1L, IssueSeverity.HIGH, false, "/src/Main.java"),
-                    createBranchIssue(2L, IssueSeverity.HIGH, false, "/src/Main.java"),
-                    createBranchIssue(3L, IssueSeverity.MEDIUM, false, "/src/Service.java"),
-                    createBranchIssue(4L, IssueSeverity.LOW, false, "/src/Utils.java"),
-                    createBranchIssue(5L, IssueSeverity.INFO, false, "/src/Config.java"),
-                    createBranchIssue(6L, IssueSeverity.HIGH, true, "/src/Fixed.java")
-            );
-
             when(branchRepository.findByProjectIdAndBranchName(10L, "main")).thenReturn(Optional.of(branch));
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(issues);
+            when(branchIssueRepository.countByBranchIdGroupedByStatusSeverityAndCategory(1L)).thenReturn(List.of(
+                    new Object[]{false, IssueSeverity.HIGH, IssueCategory.SECURITY, 2L},
+                    new Object[]{false, IssueSeverity.MEDIUM, IssueCategory.SECURITY, 1L},
+                    new Object[]{false, IssueSeverity.LOW, null, 1L},
+                    new Object[]{false, IssueSeverity.INFO, null, 1L},
+                    new Object[]{true, IssueSeverity.HIGH, IssueCategory.SECURITY, 1L}
+            ));
+            when(branchIssueRepository.findMostProblematicFiles(1L, PageRequest.of(0, 10)))
+                    .thenReturn(List.<Object[]>of(new Object[]{"/src/Main.java", 2L, 3}));
 
             BranchService.BranchStats stats = branchService.getBranchStats(10L, "main");
 
@@ -166,7 +169,9 @@ class BranchServiceTest {
             assertThat(stats.getInfoSeverityCount()).isEqualTo(1);
             assertThat(stats.getResolvedCount()).isEqualTo(1);
             assertThat(stats.getTotalAnalyses()).isEqualTo(1);
-            assertThat(stats.getMostProblematicFiles()).isNotEmpty();
+            assertThat(stats.getMostProblematicFiles()).hasSize(1);
+            assertThat(stats.getCategoryCounts()).containsExactlyEntriesOf(Map.of(IssueCategory.SECURITY, 3L));
+            verify(branchIssueRepository, never()).findByBranchId(anyLong());
             assertThat(stats.getLastAnalysisDate()).isNotNull();
             assertThat(stats.getFirstAnalysisDate()).isNotNull();
         }
@@ -176,7 +181,6 @@ class BranchServiceTest {
         void shouldReturnStatsWithNoIssues() {
             Branch branch = createBranch(1L, "main");
             when(branchRepository.findByProjectIdAndBranchName(10L, "main")).thenReturn(Optional.of(branch));
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
 
             BranchService.BranchStats stats = branchService.getBranchStats(10L, "main");
 
@@ -184,32 +188,6 @@ class BranchServiceTest {
             assertThat(stats.getMostProblematicFiles()).isEmpty();
         }
 
-        @Test
-        @DisplayName("should limit most problematic files to 10")
-        void shouldLimitMostProblematicFilesToTen() {
-            Branch branch = createBranch(1L, "main");
-            List<BranchIssue> issues = List.of(
-                    createBranchIssue(1L, IssueSeverity.HIGH, false, "/src/File1.java"),
-                    createBranchIssue(2L, IssueSeverity.HIGH, false, "/src/File2.java"),
-                    createBranchIssue(3L, IssueSeverity.HIGH, false, "/src/File3.java"),
-                    createBranchIssue(4L, IssueSeverity.HIGH, false, "/src/File4.java"),
-                    createBranchIssue(5L, IssueSeverity.HIGH, false, "/src/File5.java"),
-                    createBranchIssue(6L, IssueSeverity.HIGH, false, "/src/File6.java"),
-                    createBranchIssue(7L, IssueSeverity.HIGH, false, "/src/File7.java"),
-                    createBranchIssue(8L, IssueSeverity.HIGH, false, "/src/File8.java"),
-                    createBranchIssue(9L, IssueSeverity.HIGH, false, "/src/File9.java"),
-                    createBranchIssue(10L, IssueSeverity.HIGH, false, "/src/File10.java"),
-                    createBranchIssue(11L, IssueSeverity.HIGH, false, "/src/File11.java"),
-                    createBranchIssue(12L, IssueSeverity.HIGH, false, "/src/File12.java")
-            );
-
-            when(branchRepository.findByProjectIdAndBranchName(10L, "main")).thenReturn(Optional.of(branch));
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(issues);
-
-            BranchService.BranchStats stats = branchService.getBranchStats(10L, "main");
-
-            assertThat(stats.getMostProblematicFiles()).hasSize(10);
-        }
     }
 
     @Nested
@@ -244,7 +222,7 @@ class BranchServiceTest {
             files.add(new Object[]{"/src/Main.java", 5L});
 
             BranchService.BranchStats stats = new BranchService.BranchStats(
-                    100, 25, 35, 30, 10, 15, 5, files, lastDate, firstDate
+                    100, 25, 35, 30, 10, 15, 5, files, Map.of(), lastDate, firstDate
             );
 
             assertThat(stats.getTotalIssues()).isEqualTo(100);
@@ -267,15 +245,6 @@ class BranchServiceTest {
         setField(branch, "id", id);
         branch.setBranchName(name);
         return branch;
-    }
-
-    private BranchIssue createBranchIssue(Long id, IssueSeverity severity, boolean resolved, String filePath) {
-        BranchIssue issue = new BranchIssue();
-        setField(issue, "id", id);
-        issue.setSeverity(severity);
-        issue.setResolved(resolved);
-        issue.setFilePath(filePath);
-        return issue;
     }
 
     private void setField(Object obj, String fieldName, Object value) {

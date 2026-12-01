@@ -105,6 +105,26 @@ public interface BranchIssueRepository extends JpaRepository<BranchIssue, Long> 
     @Query("SELECT COUNT(bi) FROM BranchIssue bi WHERE bi.branch.id = :branchId")
     long countAllByBranchId(@Param("branchId") Long branchId);
 
+    @Query("""
+            SELECT bi.resolved, bi.severity, bi.issueCategory, COUNT(bi)
+            FROM BranchIssue bi WHERE bi.branch.id = :branchId
+            GROUP BY bi.resolved, bi.severity, bi.issueCategory
+            """)
+    List<Object[]> countByBranchIdGroupedByStatusSeverityAndCategory(@Param("branchId") Long branchId);
+
+    @Query("""
+            SELECT COALESCE(bi.filePath, 'unknown'), COUNT(bi), MAX(CASE
+                WHEN bi.filePath IS NULL THEN 0
+                WHEN bi.severity = org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.HIGH THEN 3
+                WHEN bi.severity = org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.MEDIUM THEN 2
+                WHEN bi.severity = org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.LOW THEN 1
+                ELSE 0 END)
+            FROM BranchIssue bi WHERE bi.branch.id = :branchId AND bi.resolved = false
+            GROUP BY COALESCE(bi.filePath, 'unknown')
+            ORDER BY COUNT(bi) DESC, COALESCE(bi.filePath, 'unknown')
+            """)
+    List<Object[]> findMostProblematicFiles(@Param("branchId") Long branchId, Pageable pageable);
+
     // ── Paged queries (use BranchIssue's own fields for ordering) ───────
 
     @Query(value = "SELECT bi FROM BranchIssue bi " +

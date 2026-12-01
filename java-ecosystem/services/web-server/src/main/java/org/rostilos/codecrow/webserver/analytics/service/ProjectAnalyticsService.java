@@ -82,9 +82,8 @@ public class ProjectAnalyticsService {
                 .toList();
     }
 
-    public List<CodeAnalysis> getRecentReportAnalyses(Long projectId, String branch) {
-        return codeAnalysisRepository.findReportHistory(projectId, normalizeBranch(branch), null, null,
-                PageRequest.of(0, 10)).getContent();
+    public List<CodeAnalysisRepository.AnalysisStatsRow> getRecentReportAnalyses(Long projectId, String branch) {
+        return codeAnalysisRepository.findRecentReportStats(projectId, normalizeBranch(branch), PageRequest.of(0, 10));
     }
 
     public AnalysesHistoryResponse getReportHistory(Long projectId, String branch, Long prNumber,
@@ -137,38 +136,14 @@ public class ProjectAnalyticsService {
      * @return "up", "down", or "stable"
      */
     public String calculateTrend(Long projectId, String branch, int timeframeDays) {
-        // Use date-filtered query instead of loading all analyses then filtering in Java
         OffsetDateTime cutoff = OffsetDateTime.now().minusDays(timeframeDays);
-
-        List<CodeAnalysis> recentAnalyses;
-        if (branch != null && !branch.isBlank()) {
-            recentAnalyses = codeAnalysisRepository.findByProjectIdAndBranchNameAndCreatedAtAfter(projectId, branch, cutoff);
-        } else {
-            recentAnalyses = codeAnalysisRepository.findByProjectIdAndCreatedAtAfter(projectId, cutoff);
-        }
-
-        recentAnalyses = recentAnalyses.stream()
-                .filter(a -> a.getStatus() != AnalysisStatus.PARTIAL)
-                .toList();
-
-        if (recentAnalyses.size() < 2) {
+        var averages = codeAnalysisRepository.findIssueTrendAverages(projectId, normalizeBranch(branch), cutoff);
+        if (averages.getFirstHalfAverage() == null) {
             return "stable";
         }
 
-        // Calculate average issues in first half vs second half
-        int midpoint = recentAnalyses.size() / 2;
-        List<CodeAnalysis> firstHalf = recentAnalyses.subList(0, midpoint);
-        List<CodeAnalysis> secondHalf = recentAnalyses.subList(midpoint, recentAnalyses.size());
-
-        double firstHalfAvg = firstHalf.stream()
-                .mapToInt(CodeAnalysis::getTotalIssues)
-                .average()
-                .orElse(0.0);
-
-        double secondHalfAvg = secondHalf.stream()
-                .mapToInt(CodeAnalysis::getTotalIssues)
-                .average()
-                .orElse(0.0);
+        double firstHalfAvg = averages.getFirstHalfAverage();
+        double secondHalfAvg = averages.getSecondHalfAverage();
 
         // Calculate percentage change
         double changeThreshold = 0.1; // 10% change threshold

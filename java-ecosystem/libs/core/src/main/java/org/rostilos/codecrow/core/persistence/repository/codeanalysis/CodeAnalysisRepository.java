@@ -380,15 +380,49 @@ public interface CodeAnalysisRepository extends JpaRepository<CodeAnalysis, Long
     Page<CodeAnalysis> findByProjectIdAndBranchNameOrderByCreatedAtDesc(
             Long projectId, String branchName, Pageable pageable);
 
-    /**
-     * Latest analysis per branch name — one row per branch.
-     * Used by the detailed-stats branchStats map.
-     */
-    @Query("SELECT a FROM CodeAnalysis a WHERE a.project.id = :projectId " +
+    interface AnalysisStatsRow {
+        String getBranchName();
+        String getSourceBranchName();
+        OffsetDateTime getCreatedAt();
+        OffsetDateTime getUpdatedAt();
+        int getTotalIssues();
+        AnalysisStatus getStatus();
+    }
+
+    String STATS_COLUMNS = "SELECT a.branchName AS branchName, a.sourceBranchName AS sourceBranchName, " +
+            "a.createdAt AS createdAt, a.updatedAt AS updatedAt, a.totalIssues AS totalIssues, a.status AS status ";
+
+    @Query(STATS_COLUMNS + "FROM CodeAnalysis a WHERE a.project.id = :projectId " +
+            "AND (:branch IS NULL OR a.branchName = :branch) " +
+            "AND a.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL " +
+            "ORDER BY a.createdAt DESC, a.id DESC")
+    List<AnalysisStatsRow> findRecentReportStats(@Param("projectId") Long projectId,
+                                                @Param("branch") String branch, Pageable pageable);
+
+    @Query(STATS_COLUMNS + "FROM CodeAnalysis a WHERE a.project.id = :projectId " +
             "AND a.id IN (SELECT MAX(b.id) FROM CodeAnalysis b " +
             "WHERE b.project.id = :projectId " +
             "AND b.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL GROUP BY b.branchName)")
-    List<CodeAnalysis> findLatestAnalysisPerBranch(@Param("projectId") Long projectId);
+    List<AnalysisStatsRow> findLatestAnalysisPerBranch(@Param("projectId") Long projectId);
+
+    @Query(value = """
+            SELECT AVG(CAST(total_issues AS double precision)) FILTER (WHERE row_num <= row_count / 2) AS "firstHalfAverage",
+                   AVG(CAST(total_issues AS double precision)) FILTER (WHERE row_num > row_count / 2) AS "secondHalfAverage"
+            FROM (
+                SELECT total_issues, ROW_NUMBER() OVER (ORDER BY created_at, id) AS row_num,
+                       COUNT(*) OVER () AS row_count
+                FROM code_analysis
+                WHERE project_id = :projectId AND created_at >= :cutoff AND status <> 'PARTIAL'
+                  AND (CAST(:branch AS text) IS NULL OR target_branch_name = :branch)
+            ) ordered
+            """, nativeQuery = true)
+    IssueTrendAverages findIssueTrendAverages(@Param("projectId") Long projectId,
+                                             @Param("branch") String branch, @Param("cutoff") OffsetDateTime cutoff);
+
+    interface IssueTrendAverages {
+        Double getFirstHalfAverage();
+        Double getSecondHalfAverage();
+    }
 
     /**
      * Analyses within a timeframe — lightweight, for trend calculation.

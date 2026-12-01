@@ -3,9 +3,11 @@ package org.rostilos.codecrow.webserver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.rostilos.codecrow.core.model.branch.Branch;
+import org.rostilos.codecrow.core.model.branch.BranchIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.*;
 import org.rostilos.codecrow.core.model.pullrequest.PullRequest;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchRepository;
+import org.rostilos.codecrow.core.persistence.repository.branch.BranchIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.pullrequest.PullRequestRepository;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
@@ -29,6 +31,7 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
     @Autowired private CodeAnalysisService codeAnalysisService;
 
     @Autowired private BranchRepository branchRepository;
+    @Autowired private BranchIssueRepository branchIssueRepository;
     @Autowired private PullRequestRepository pullRequestRepository;
 
     private Project project;
@@ -88,6 +91,78 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
         CodeAnalysisService.AnalysisStats stats = codeAnalysisService.getProjectAnalysisStats(project.getId());
         assertThat(stats.getTotalAnalyses()).isEqualTo(2);
         assertThat(stats.getAverageIssuesPerAnalysis()).isEqualTo(1);
+    }
+
+    @Test
+    void branchStatsAggregateOpenFindingsAndKeepOnlyTheTenHighestCountFiles() {
+        Branch main = branch(project, "main");
+        Branch foreign = branch(createProject("foreign"), "main");
+        for (int i = 0; i < 12; i++) {
+            branchIssue(main, "file-" + i, IssueSeverity.LOW, null, false);
+        }
+        branchIssue(main, "file-0", IssueSeverity.HIGH, IssueCategory.CODE_QUALITY, false);
+        branchIssue(main, "file-1", IssueSeverity.HIGH, IssueCategory.CODE_QUALITY, true);
+        branchIssue(foreign, "file-foreign", IssueSeverity.HIGH, IssueCategory.SECURITY, false);
+
+        authenticatedRequest("reviewer").queryParam("branch", "main").get(base + "/detailed-stats").then()
+                .statusCode(200).body("totalIssues", equalTo(13)).body("resolvedIssuesCount", equalTo(1))
+                .body("highIssues", equalTo(1)).body("lowIssues", equalTo(12))
+                .body("issuesByType.quality", equalTo(1)).body("issuesByType.security", equalTo(0))
+                .body("recentAnalyses.targetBranch", contains("main"))
+                .body("branchStats.main.totalIssues", equalTo(13))
+                .body("topFiles", hasSize(10)).body("topFiles[0].file", equalTo("file-0"))
+                .body("topFiles[0].issues", equalTo(2)).body("topFiles[0].severity", equalTo("critical"))
+                .body("topFiles.find { it.file == 'file-1' }.severity", equalTo("low"))
+                .body("topFiles.file", not(hasItem("file-foreign")));
+
+        authenticatedRequest("reviewer").queryParam("branch", "missing").get(base + "/detailed-stats").then()
+                .statusCode(200).body("totalIssues", equalTo(0)).body("recentAnalyses", empty())
+                .body("topFiles", empty()).body("trend", equalTo("stable"));
+    }
+
+    @Test
+    void projectStatsLimitFilesAndRecentReportsAndUseChronologicalTrendHalves() {
+        for (int i = 0; i < 12; i++) {
+            CodeAnalysisIssue issue = new CodeAnalysisIssue();
+            issue.setFilePath("/src/file-" + i + ".java");
+            issue.setLineNumber(12);
+            issue.setSeverity(IssueSeverity.LOW);
+            issue.setTitle("Saved finding");
+            issue.setReason("Saved finding details");
+            completed.addIssue(issue);
+        }
+        completed.updateIssueCounts();
+        analysisRepository.saveAndFlush(completed);
+        for (long i = 1; i <= 11; i++) {
+            analysis(project, AnalysisStatus.ACCEPTED, 100 + i, 1, "main", 1);
+        }
+
+        authenticatedRequest("reviewer").get(base + "/detailed-stats").then()
+                .statusCode(200).body("topFiles", hasSize(10)).body("recentAnalyses", hasSize(10))
+                .body("topFiles.file", not(hasItem("/src/partial.java")))
+                .body("branchStats.main.totalIssues", equalTo(0))
+                .body("trend", equalTo("down"));
+        authenticatedRequest("reviewer").queryParam("branch", "main").get(base + "/detailed-stats").then()
+                .statusCode(200).body("recentAnalyses.targetBranch", everyItem(equalTo("main")))
+                .body("trend", equalTo("down"));
+    }
+
+    private Branch branch(Project owner, String name) {
+        Branch branch = new Branch();
+        branch.setProject(owner);
+        branch.setBranchName(name);
+        return branchRepository.saveAndFlush(branch);
+    }
+
+    private void branchIssue(Branch branch, String file, IssueSeverity severity, IssueCategory category, boolean resolved) {
+        BranchIssue issue = new BranchIssue();
+        issue.setBranch(branch);
+        issue.setFilePath(file);
+        issue.setSeverity(severity);
+        issue.setIssueCategory(category);
+        issue.setReason("Saved finding details");
+        issue.setResolved(resolved);
+        branchIssueRepository.saveAndFlush(issue);
     }
 
     @Test

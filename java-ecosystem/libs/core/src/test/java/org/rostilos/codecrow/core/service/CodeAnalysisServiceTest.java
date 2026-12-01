@@ -1491,7 +1491,7 @@ class CodeAnalysisServiceTest {
             when(issueRepository.countByProjectIdAndSeverity(1L, IssueSeverity.MEDIUM)).thenReturn(7L);
             when(issueRepository.countByProjectIdAndSeverity(1L, IssueSeverity.LOW)).thenReturn(5L);
             when(issueRepository.countByProjectIdAndSeverity(1L, IssueSeverity.INFO)).thenReturn(2L);
-            when(issueRepository.findMostProblematicFilesByProjectId(1L)).thenReturn(List.of());
+            when(issueRepository.findMostProblematicFilesByProjectId(1L, org.springframework.data.domain.PageRequest.of(0, 10))).thenReturn(List.of());
 
             CodeAnalysisService.AnalysisStats stats = codeAnalysisService.getProjectAnalysisStats(1L);
 
@@ -1510,7 +1510,7 @@ class CodeAnalysisServiceTest {
             when(codeAnalysisRepository.countReportableByProjectId(1L)).thenReturn(0L);
             when(codeAnalysisRepository.getAverageIssuesPerReportableAnalysis(1L)).thenReturn(null);
             when(issueRepository.countByProjectIdAndSeverity(eq(1L), any())).thenReturn(0L);
-            when(issueRepository.findMostProblematicFilesByProjectId(1L)).thenReturn(List.of());
+            when(issueRepository.findMostProblematicFilesByProjectId(1L, org.springframework.data.domain.PageRequest.of(0, 10))).thenReturn(List.of());
 
             CodeAnalysisService.AnalysisStats stats = codeAnalysisService.getProjectAnalysisStats(1L);
 

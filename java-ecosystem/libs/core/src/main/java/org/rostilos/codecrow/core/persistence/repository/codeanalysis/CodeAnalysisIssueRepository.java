@@ -2,6 +2,7 @@ package org.rostilos.codecrow.core.persistence.repository.codeanalysis;
 
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -56,8 +57,8 @@ public interface CodeAnalysisIssueRepository extends JpaRepository<CodeAnalysisI
     @Query("SELECT cai.filePath, COUNT(cai) FROM CodeAnalysisIssue cai " +
             "WHERE cai.analysis.project.id = :projectId " +
             "AND cai.analysis.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL " +
-            "GROUP BY cai.filePath ORDER BY COUNT(cai) DESC")
-    List<Object[]> findMostProblematicFilesByProjectId(@Param("projectId") Long projectId);
+            "GROUP BY cai.filePath ORDER BY COUNT(cai) DESC, cai.filePath")
+    List<Object[]> findMostProblematicFilesByProjectId(@Param("projectId") Long projectId, Pageable pageable);
 
     @Query("SELECT COUNT(DISTINCT cai.filePath) FROM CodeAnalysisIssue cai " +
             "WHERE cai.analysis.id = :analysisId AND cai.filePath IS NOT NULL")

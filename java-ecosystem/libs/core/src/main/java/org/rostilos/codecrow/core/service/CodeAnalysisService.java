@@ -17,6 +17,7 @@ import org.rostilos.codecrow.core.util.tracking.LineHashSequence;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -1081,7 +1082,7 @@ public class CodeAnalysisService {
         long lowSeverityCount = issueRepository.countByProjectIdAndSeverity(projectId, IssueSeverity.LOW);
         long infoSeverityCount = issueRepository.countByProjectIdAndSeverity(projectId, IssueSeverity.INFO);
 
-        List<Object[]> problematicFiles = issueRepository.findMostProblematicFilesByProjectId(projectId);
+        List<Object[]> problematicFiles = issueRepository.findMostProblematicFilesByProjectId(projectId, PageRequest.of(0, 10));
 
         return new AnalysisStats(totalAnalyses, avgIssues != null ? avgIssues : 0.0,
                 highSeverityCount, mediumSeverityCount, lowSeverityCount, infoSeverityCount, problematicFiles);
