@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
@@ -49,7 +49,7 @@ services:
     image: redis:7-alpine
     container_name: codecrow-redis
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     networks:
@@ -62,7 +62,7 @@ services:
     restart: unless-stopped
 
   web-server:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-web-server:latest
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-web-server:${WEB_SERVER_IMAGE_TAG:-latest}
     container_name: codecrow-web-application
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-codecrow_ai}
@@ -98,7 +98,7 @@ services:
       CODECROW_RAG_API_URL: http://codecrow-rag-pipeline:8001
       CODECROW_PIPELINE_AGENT_BASE_URL: http://pipeline-agent:8082
     ports:
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:${WEB_SERVER_HOST_PORT:-8081}:8081"
     depends_on:
       postgres:
         condition: service_healthy
@@ -121,7 +121,7 @@ services:
     restart: unless-stopped
 
   pipeline-agent:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-pipeline-agent:latest
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-pipeline-agent:${PIPELINE_AGENT_IMAGE_TAG:-latest}
     container_name: codecrow-pipeline-agent
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-codecrow_ai}
@@ -164,7 +164,7 @@ services:
       ANALYSIS_PROMPT_DRY_RUN_PROJECT_IDS: ${ANALYSIS_PROMPT_DRY_RUN_PROJECT_IDS:-}
       LOGGING_FILE_NAME: /app/logs/codecrow-pipeline-agent.log
     ports:
-      - "127.0.0.1:8082:8082"
+      - "127.0.0.1:${PIPELINE_AGENT_HOST_PORT:-8082}:8082"
     depends_on:
       postgres:
         condition: service_healthy
@@ -194,7 +194,7 @@ services:
       - "host.docker.internal:host-gateway"
 
   inference-orchestrator:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-inference-orchestrator:latest
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-inference-orchestrator:${INFERENCE_ORCHESTRATOR_IMAGE_TAG:-latest}
     container_name: codecrow-inference-orchestrator
     ports:
       - "127.0.0.1:${INFERENCE_ORCHESTRATOR_HOST_PORT:-8000}:8000"
@@ -254,7 +254,7 @@ services:
           memory: 10G
 
   rag-pipeline:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-rag-pipeline:latest
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-rag-pipeline:${RAG_PIPELINE_IMAGE_TAG:-latest}
     container_name: codecrow-rag-pipeline
     environment:
       SERVICE_SECRET: ${INTERNAL_API_SECRET:?INTERNAL_API_SECRET must be set in .env}
@@ -288,10 +288,10 @@ services:
       - "host.docker.internal:host-gateway"
 
   web-frontend:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-web-frontend:latest
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-web-frontend:${WEB_FRONTEND_IMAGE_TAG:-latest}
     container_name: codecrow-web-frontend
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${WEB_FRONTEND_HOST_PORT:-8080}:8080"
     networks:
       - codecrow-network
     volumes:
@@ -305,7 +305,7 @@ services:
     restart: unless-stopped
 
   composer-audit:
-    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-composer-audit:latest
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-rostilos}/codecrow-composer-audit:${COMPOSER_AUDIT_IMAGE_TAG:-latest}
     read_only: true
     cap_drop: [ALL]
     # Used only by entrypoint to install the egress firewall and drop to UID 1001.

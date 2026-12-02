@@ -51,9 +51,11 @@ class StageTestCase(unittest.TestCase):
         docker = self.bin / "docker"
         docker.write_text(f"#!{sys.executable}\n" + DOCKER_STUB)
         docker.chmod(0o755)
-        for name in ("server-deploy-stage.sh", "service-selection.sh"):
+        for name in ("server-deploy-stage.sh", "server-deploy.sh", "service-selection.sh"):
             shutil.copy(ROOT / "deployment/ci" / name, self.deploy / name)
-        shutil.copy(ROOT / "deployment/docker-compose.stage.yml", self.deploy)
+        for target in ("stage", "prod"):
+            shutil.copy(ROOT / f"deployment/docker-compose.{target}.yml", self.deploy)
+        (self.deploy / ".codecrow-staging").touch()
         (self.deploy / ".env").write_text(ENV)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", DOCKER_CALLS=str(self.calls_file), GITHUB_REPOSITORY_OWNER="ExampleOwner")
         for key in ("CODECROW_IMAGE_TAG", "CODECROW_GHCR_LOGIN_STDIN", "CODECROW_DEPLOY_SERVICES"):
@@ -88,7 +90,7 @@ class StageDeploymentTests(StageTestCase):
         self.assertTrue(any("--include-deps" in call for call in calls))
         self.assertTrue(any("--wait" in call and "--force-recreate" in call for call in calls))
         self.assertFalse(any(token in call for call in calls for token in ("down", "prune", "--volumes")))
-        self.assertTrue(all(call[call.index("--project-name") + 1] == "codecrow-stage" for call in calls))
+        self.assertTrue(all(call[call.index("--project-name") + 1] == "codecrow-staging" for call in calls))
 
     def test_partial_frontend_deploy_preserves_backend_revisions(self):
         self.seed_tags()
@@ -110,7 +112,7 @@ class StageDeploymentTests(StageTestCase):
     def test_redeploy_without_existing_release_reports_error(self):
         result = self.run_deploy(tag="")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No deployed staging release exists", result.stderr)
+        self.assertIn("No deployed release exists", result.stderr)
         self.assertFalse(any("up" in call["args"] for call in self.calls()))
 
     def test_pull_failure_keeps_previous_release_and_does_not_recreate(self):
@@ -168,14 +170,13 @@ class StageDeploymentTests(StageTestCase):
     def test_rendered_compose_uses_stage_releases_and_supports_sqlite(self):
         env_file = self.work / "render.env"
         env_file.write_text(ENV)
-        # Match server-deploy-stage.sh: the CLI sets the project name. Stage
-        # runs on a separate VPS and can use production container/volume names
-        # and ports; image packages and per-service release tags remain separate.
-        def render(image_env=None):
-            command = [shutil.which("docker"), "compose", "--project-name", "codecrow-stage", "--env-file", str(env_file)]
+        # Render both projects together to check the same Docker host can run them.
+        def render(image_env=None, target="stage"):
+            command = [shutil.which("docker"), "compose", "--project-name",
+                       "codecrow-staging" if target == "stage" else "codecrow-stage", "--env-file", str(env_file)]
             if image_env is not None:
                 command.extend(["--env-file", str(image_env)])
-            command.extend(["-f", str(ROOT / "deployment/docker-compose.stage.yml"), "config", "--format", "json"])
+            command.extend(["-f", str(ROOT / f"deployment/docker-compose.{target}.yml"), "config", "--format", "json"])
             env = dict(os.environ, GITHUB_REPOSITORY_OWNER="example")
             for service in SERVICES:
                 env.pop(f"{service.upper().replace('-', '_')}_IMAGE_TAG", None)
@@ -186,12 +187,24 @@ class StageDeploymentTests(StageTestCase):
             return json.loads(result.stdout)
 
         stage = render()
-        self.assertEqual(stage["name"], "codecrow-stage")
+        self.assertEqual(stage["name"], "codecrow-staging")
+        production = render(target="prod")
+        self.assertTrue({volume["name"] for volume in stage["volumes"].values()}
+                        .isdisjoint(volume["name"] for volume in production["volumes"].values()))
+        self.assertTrue({network["name"] for network in stage["networks"].values()}
+                        .isdisjoint(network["name"] for network in production["networks"].values()))
+        self.assertTrue(all("container_name" not in service for service in stage["services"].values()))
+        stage_ports = {port["published"] for service in stage["services"].values() for port in service.get("ports", [])}
+        prod_ports = {port["published"] for service in production["services"].values() for port in service.get("ports", [])}
+        self.assertTrue(stage_ports.isdisjoint(prod_ports))
+        self.assertEqual(stage["services"]["web-server"]["environment"]["CODECROW_RAG_API_URL"], "http://rag-pipeline:8001")
+        self.assertEqual(stage["services"]["inference-orchestrator"]["environment"]["CODECROW_API_URL"], "http://web-server:8081")
+        self.assertEqual(production["volumes"]["postgres_data"]["name"], "postgres_data")
         for service, definition in stage["services"].items():
             for port in definition.get("ports", []):
                 self.assertEqual(port["host_ip"], "127.0.0.1")
             if service in SERVICES:
-                self.assertEqual(definition["image"], f"ghcr.io/example/codecrow-stage-{service}:stage")
+                self.assertEqual(definition["image"], f"ghcr.io/example/codecrow-stage-{service}:staging")
         self.assertNotIn("qdrant", stage["services"])
         rag = stage["services"]["rag-pipeline"]
         self.assertEqual(rag["environment"]["STRUCTURAL_INDEX_ROOT"], "/var/lib/codecrow/structural-index")
@@ -238,10 +251,10 @@ class BuildTagTests(StageTestCase):
         for key in ("CODECROW_REGISTRY_IMAGE_PREFIX", "CODECROW_IMAGE_TAG", "CODECROW_IMAGE_ALIAS", "CODECROW_BUILD_CACHE_PREFIX", "CODECROW_DOCKER_OUTPUT", "CODECROW_DOCKER_OBSERVABILITY"):
             env.pop(key, None)
         if stage:
-            env.update(CODECROW_REGISTRY_IMAGE_PREFIX="codecrow-stage", CODECROW_IMAGE_TAG="stage-exact-sha", CODECROW_IMAGE_ALIAS="stage", CODECROW_BUILD_CACHE_PREFIX="stage-")
+            env.update(CODECROW_REGISTRY_IMAGE_PREFIX="codecrow-stage", CODECROW_IMAGE_TAG="stage-exact-sha", CODECROW_IMAGE_ALIAS="staging", CODECROW_BUILD_CACHE_PREFIX="stage-")
             # Exercise the setting actually passed by CI, not a hard-coded
             # enabled value that would miss a workflow selecting bare images.
-            workflow = (ROOT / ".github/workflows/deploy-stage.yml").read_text()
+            workflow = (ROOT / ".github/workflows/deploy-build.yml").read_text()
             observability = re.search(r"^\s+CODECROW_DOCKER_OBSERVABILITY:\s*(\w+)\s*$", workflow, re.MULTILINE)
             if observability:
                 env["CODECROW_DOCKER_OBSERVABILITY"] = observability.group(1)
@@ -250,7 +263,7 @@ class BuildTagTests(StageTestCase):
         args = self.calls()[0]["args"]
         if stage:
             self.assertIn(f"ghcr.io/exampleowner/codecrow-stage-{service}:stage-exact-sha", args)
-            self.assertIn(f"ghcr.io/exampleowner/codecrow-stage-{service}:stage", args)
+            self.assertIn(f"ghcr.io/exampleowner/codecrow-stage-{service}:staging", args)
             self.assertIn(f"type=gha,scope=stage-codecrow-{service}", args)
             self.assertNotIn(f"ghcr.io/exampleowner/codecrow-{service}:latest", args)
         else:
@@ -261,7 +274,7 @@ class BuildTagTests(StageTestCase):
         self.assertIn("--push", args)
 
 
-class RunnerUploadTests(StageTestCase):
+class RunnerUploadFixture(StageTestCase):
     def setUp(self):
         super().setUp()
         ssh = self.bin / "ssh"
@@ -282,8 +295,12 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, executable='/bin/bash', input=
     def run_runner(self, **overrides):
         return subprocess.run(["bash", str(ROOT / "deployment/ci/deploy-stage.sh")], env=dict(self.runner_env, **overrides), capture_output=True, text=True)
 
+
+class RunnerUploadTests(RunnerUploadFixture):
     def test_upload_keeps_config_private_and_handles_shell_characters_in_path(self):
         destination = self.work / "stage space; touch unintended-file"
+        destination.mkdir()
+        (destination / ".codecrow-staging").touch()
         result = self.run_runner(STAGE_DEPLOY_PATH=str(destination))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((ROOT / "unintended-file").exists())
@@ -306,6 +323,19 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, executable='/bin/bash', input=
         self.assertIn("STAGE_DEPLOY_SSH_KEY is required", result.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_legacy_live_stage_directory_cannot_be_selected(self):
+        result = self.run_runner(STAGE_DEPLOY_PATH="/opt/codecrow-stage")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_stage_cannot_upload_to_unmarked_directory(self):
+        (self.deploy / ".codecrow-staging").unlink()
+        original = (self.deploy / ".env").read_text()
+        result = self.run_runner(STAGE_ENV_DEPLOYMENT="changed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.deploy / ".env").read_text(), original)
+        self.assertEqual(self.calls(), [])
+
     def test_production_directory_cannot_be_selected(self):
         result = self.run_runner(STAGE_DEPLOY_PATH="/opt/codecrow")
         self.assertNotEqual(result.returncode, 0)
@@ -313,12 +343,81 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, executable='/bin/bash', input=
         self.assertEqual(self.calls(), [])
 
 
+
+class ProductionDeploymentTests(RunnerUploadFixture):
+    def run_production(self, mark_stage=False, **overrides):
+        if not mark_stage:
+            (self.deploy / ".codecrow-staging").unlink(missing_ok=True)
+        production_env = {key.removeprefix("STAGE_"): value for key, value in self.runner_env.items()
+                          if key.startswith("STAGE_")}
+        production_env.update(DEPLOY_PROJECT_NAME="codecrow-stage", CODECROW_IMAGE_TAG="production-approved")
+        production_env.update(overrides)
+        return subprocess.run(
+            ["bash", str(ROOT / "deployment/ci/deploy.sh")],
+            env=dict(self.runner_env, **production_env), capture_output=True, text=True,
+        )
+
+    def test_production_promotion_keeps_live_project_and_replaces_all_staging_tags(self):
+        self.seed_tags()
+        result = self.run_production(MOCK_POSTGRES_RUNNING="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(self.tags().values()), {"production-approved"})
+        compose_calls = [call["args"] for call in self.calls() if call["args"][0] == "compose"]
+        self.assertTrue(compose_calls)
+        self.assertTrue(all(call[call.index("--project-name") + 1] == "codecrow-stage" for call in compose_calls))
+        self.assertTrue(all(call[call.index("-f") + 1].endswith("docker-compose.prod.yml") for call in compose_calls))
+        self.assertTrue(any("pg_dump" in " ".join(call) for call in compose_calls))
+
+    def test_production_refuses_partial_promotion_over_stage_tags(self):
+        self.seed_tags()
+        result = self.run_production(CODECROW_DEPLOY_SERVICES="frontend")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(set(self.tags().values()), {"stage-old"})
+        self.assertFalse(any("up" in call["args"] for call in self.calls()))
+
+    def test_production_rejects_stage_directory(self):
+        result = self.run_production(mark_stage=True, ENV_DEPLOYMENT="changed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.deploy / ".env").read_text(), ENV)
+        self.assertEqual(self.calls(), [])
+
+    def test_production_does_not_read_stage_secrets(self):
+        result = self.run_production(DEPLOY_SSH_KEY="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("DEPLOY_SSH_KEY is required", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+
+@unittest.skipUnless(shutil.which("jq"), "jq is required for the GitHub approval check")
+class ApprovalTests(StageTestCase):
+    def test_production_deployment_requires_a_production_approval_on_this_run(self):
+        workflow = (ROOT / ".github/workflows/deploy.yml").read_text()
+        approval = workflow.split("- name: Verify production approval", 1)[1].split("- uses:", 1)[0]
+        script = "\n".join(line.removeprefix("          ") for line in approval.split("run: |", 1)[1].strip("\n").splitlines())
+        gh = self.bin / "gh"
+        gh.write_text("#!/bin/sh\nprintf '%s\n' \"$FAKE_APPROVALS\"\n")
+        gh.chmod(0o755)
+        for attempt, events, succeeds in [
+            ("1", [], False),
+            ("1", [{"state": "approved", "environments": [{"name": "staging"}]}], False),
+            ("1", [{"state": "rejected", "environments": [{"name": "production"}]}], False),
+            ("1", [{"state": "approved", "environments": [{"name": "production"}]}], True),
+            ("2", [{"state": "approved", "environments": [{"name": "production"}]}], False),
+        ]:
+            with self.subTest(attempt=attempt, events=events):
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
+                                        env=dict(self.env, FAKE_APPROVALS=json.dumps(events), GITHUB_RUN_ATTEMPT=attempt,
+                                                 GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="123"),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+
 class InitializationTests(StageTestCase):
     def test_initialization_preserves_existing_stage_credentials(self):
         destination = self.work / "initialized-stage"
         command = ["bash", str(ROOT / "deployment/ci/server-init-stage.sh"), pwd.getpwuid(os.getuid()).pw_name, str(destination)]
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((destination / ".codecrow-staging").is_file())
         self.assertTrue((destination / "config/java-shared/github-private-key").is_dir())
         (destination / ".env").write_text("existing-stage-credentials")
         result = subprocess.run(command, capture_output=True, text=True)
