@@ -157,8 +157,6 @@ public class QaDocCommandProcessor implements CommentCommandProcessor {
                         "Task management connection not found. It may have been deleted.");
             }
 
-            TaskManagementClient client = createClient(connection);
-
             // 3. Extract or parse the task ID
             String explicitTaskId = (String) additionalData.get("taskId");
             String taskId;
@@ -170,11 +168,12 @@ public class QaDocCommandProcessor implements CommentCommandProcessor {
             }
 
             if (taskId == null || taskId.isBlank()) {
-                return WebhookResult.error(
+                return WebhookResult.ignored(
                         "Could not extract a task ID. Either provide one explicitly " +
                         "(`/codecrow qa-doc PROJ-123`) or configure task ID extraction in Project Settings.");
             }
 
+            TaskManagementClient client = createClient(connection);
             operation = operations.open(project, payload.pullRequestId() == null ? null : Long.valueOf(payload.pullRequestId()), taskId, eventConsumer);
             log.info("Resolved task ID: {} for project={}, PR={}",
                     taskId, project.getId(), payload.pullRequestId());

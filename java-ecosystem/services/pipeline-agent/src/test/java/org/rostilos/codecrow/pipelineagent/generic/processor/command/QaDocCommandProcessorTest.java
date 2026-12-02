@@ -595,7 +595,7 @@ class QaDocCommandProcessorTest {
             configureProject(enabledConfig());
             TaskManagementConnection conn = createConnection();
             when(connectionRepository.findByIdAndWorkspaceId(CONNECTION_ID, 9L)).thenReturn(Optional.of(conn));
-            when(clientFactory.createClient(any(), anyString(), anyString(), anyString()))
+            lenient().when(clientFactory.createClient(any(), anyString(), anyString(), anyString()))
                     .thenReturn(taskManagementClient);
         }
 
@@ -754,19 +754,20 @@ class QaDocCommandProcessorTest {
         }
 
         @Test
-        @DisplayName("should return error when task ID cannot be extracted")
-        void shouldReturnErrorWhenNoTaskId() {
+        @DisplayName("should skip QA when task ID cannot be extracted")
+        void shouldSkipWhenNoTaskId() {
             WebhookPayload payload = createPayload("feature/no-ticket-here");
 
             WebhookResult result = processor.process(payload, project, eventConsumer, Map.of());
 
-            assertThat(result.success()).isFalse();
+            assertThat(result.status()).isEqualTo("ignored");
             assertThat(result.message()).contains("Could not extract a task ID");
+            verifyNoInteractions(clientFactory, taskManagementClient, operationService, qaDocGenerationService);
         }
 
         @Test
-        @DisplayName("should return error when branch is null")
-        void shouldReturnErrorWhenBranchNull() {
+        @DisplayName("should skip QA when branch is null")
+        void shouldSkipWhenBranchNull() {
             WebhookPayload payload = new WebhookPayload(
                     EVcsProvider.GITHUB, "issue_comment", "repo-id", "my-repo", "my-org",
                     PR_ID, null, "main", "abc123", null
@@ -774,8 +775,9 @@ class QaDocCommandProcessorTest {
 
             WebhookResult result = processor.process(payload, project, eventConsumer, Map.of());
 
-            assertThat(result.success()).isFalse();
+            assertThat(result.status()).isEqualTo("ignored");
             assertThat(result.message()).contains("Could not extract a task ID");
+            verifyNoInteractions(clientFactory, taskManagementClient, operationService, qaDocGenerationService);
         }
     }
 

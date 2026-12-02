@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.job.*;
 import org.rostilos.codecrow.core.model.project.Project;
@@ -77,7 +78,9 @@ class QaDocRecoverySchedulerTest {
         verify(webhooks).processWebhookAsync(eq(provider),eq(1L),eq(payload),eq(handler),eq(job));
         verifyNoInteractions(command);
     }
-    @Test void autoWorkerUsesSavedSourceAndExactAnalysisThenReportsFailure() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void autoWorkerUsesSavedSourceAndReportsTheOutcomeOnTheSeparateQaJob(boolean missingTaskId) {
         var job=candidate(JobTriggerSource.CHAINED); var project=job.getProject();
         var repo=mock(org.rostilos.codecrow.core.model.vcs.VcsRepoInfo.class);
         var conn=mock(org.rostilos.codecrow.core.model.vcs.VcsConnection.class);
@@ -92,9 +95,18 @@ class QaDocRecoverySchedulerTest {
             WebhookPayload payload=inv.getArgument(0);
             assertThat(payload.commitHash()).isEqualTo("head");
             assertThat(payload.rawPayload().path("pull_request").path("title").asText()).isEqualTo("saved title");
-            return WebhookHandler.WebhookResult.error("handoff failed");
+            return missingTaskId
+                    ? WebhookHandler.WebhookResult.ignored("Could not extract a task ID")
+                    : WebhookHandler.WebhookResult.error("handoff failed");
         });
-        scheduler(Runnable::run).recover(); verify(jobs).failJob(job,"handoff failed");
-        verify(jobs,never()).completeJob(any());
+        scheduler(Runnable::run).recover();
+
+        verify(jobs).claimQaJobForExecution(job);
+        if (missingTaskId) {
+            verify(jobs).skipJob(job, "Could not extract a task ID");
+        } else {
+            verify(jobs).failJob(job, "handoff failed");
+        }
+        verifyNoMoreInteractions(jobs);
     }
 }

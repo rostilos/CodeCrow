@@ -110,6 +110,32 @@ class WebhookAsyncProcessorBranchGateTest {
         verifyNoMoreInteractions(reporting);
     }
 
+    @ParameterizedTest
+    @EnumSource(value = EVcsProvider.class, names = {"BITBUCKET_CLOUD", "GITHUB", "GITLAB"})
+    void qaCommandWithoutTaskIdIsSkippedAndCleansUpItsPlaceholder(EVcsProvider provider) throws Exception {
+        var reporting = mock(VcsReportingService.class);
+        var job = new Job();
+        job.setJobType(JobType.QA_DOC_COMMAND);
+        var payload = new WebhookPayload(provider, "comment", "repo-id", "repo", "owner",
+                "42", "feature/no-task", "main", "head", null,
+                new WebhookPayload.CommentData("command", "/codecrow qa-doc", "user", "user",
+                        null, false, null, null), "user", "user");
+        String reason = "Could not extract a task ID";
+        when(vcsServiceFactory.getReportingService(provider)).thenReturn(reporting);
+        when(projectRepository.findById(1L)).thenReturn(Optional.of(project));
+        when(jobService.claimQaJobForExecution(job)).thenReturn(true);
+        when(reporting.postComment(eq(project), eq(42L), anyString(), anyString())).thenReturn("temporary");
+        when(handler.handle(eq(payload), eq(project), any())).thenReturn(WebhookHandler.WebhookResult.ignored(reason));
+
+        processor.processWebhookInTransaction(provider, 1L, payload, handler, job);
+
+        verify(reporting).deleteComment(project, 42L, "temporary");
+        verify(jobService).skipJob(job, reason);
+        verify(jobService, never()).failJob(any(), anyString());
+        verify(jobService, never()).completeJob(any());
+        verifyNoInteractions(branchAnalysisGateService);
+    }
+
     @Test
     void duplicateDispatchDoesNotReachProviderHandler() {
         Job job = new Job();
