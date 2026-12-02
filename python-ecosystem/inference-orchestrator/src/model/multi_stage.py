@@ -7,10 +7,17 @@ These models are used for the multi-stage PR review process:
 - Stage 2: Cross-file analysis (CrossFileAnalysisResult)
 """
 
-from typing import Optional, List
-from pydantic import BaseModel, Field
+import json
+import logging
+from typing import Optional, List, Literal
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
-from model.output_schemas import CodeReviewIssue
+from model.output_schemas import CausalLine, CodeReviewIssue
+
+
+class SpecialistQuestion(BaseModel):
+    category: Literal["security", "state_integrity", "concurrency"]
+    question: str = Field(description="A remaining failure hypothesis, including its source or build evidence and the check that would resolve it.")
 
 
 class FileReviewOutput(BaseModel):
@@ -21,13 +28,90 @@ class FileReviewOutput(BaseModel):
         default_factory=list,
         description="Current actionable defects plus matched previous-issue resolutions; omit successful fixes, praise, INFO notes, and speculative advice",
     )
-    confidence: str = Field(description="Confidence level (HIGH/MEDIUM/LOW)")
+    confidence: str = Field(
+        default="MEDIUM",
+        description="Confidence level (HIGH/MEDIUM/LOW)",
+    )
     note: str = Field(default="", description="Optional analysis note")
+    specialistQuestions: Optional[List[SpecialistQuestion]] = Field(default=None, description="Outstanding specialist questions after source review. An empty list means no supplemental pass is needed.")
+
+    @field_validator("specialistQuestions", mode="before")
+    @classmethod
+    def usable_specialist_questions(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, list) and all(isinstance(q, SpecialistQuestion) or
+                isinstance(q, dict) and q.get("category") in ("security", "state_integrity", "concurrency")
+                and isinstance(q.get("question"), str) and q["question"].strip() for q in value):
+            return value
+        logging.getLogger(__name__).info("Ignoring malformed optional specialist routing; using batch cues")
+        return None
+
+    @field_validator("issues", mode="before")
+    @classmethod
+    def normalize_null_issues(cls, value):
+        """Treat an explicit JSON null like the field's existing empty default."""
+        return [] if value is None else value
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def normalize_null_note(cls, value):
+        """Keep the internal note contract string-only for tolerant LLM input."""
+        return "" if value is None else value
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def normalize_null_confidence(cls, value):
+        """Use the neutral confidence when an LLM emits an explicit null."""
+        return "MEDIUM" if value is None else value
 
 
 class FileReviewBatchOutput(BaseModel):
     """Stage 1 Output: Batch of file reviews."""
     reviews: List[FileReviewOutput] = Field(description="List of review results for the files in the batch")
+
+    @classmethod
+    def for_paths(cls, paths):
+        paths = list(dict.fromkeys(paths))
+
+        def require_file_slots(schema):
+            review = schema['properties']['reviews']['items']
+            schema['properties']['reviews'] = dict(
+                type='object', additionalProperties=False,
+                properties={path: review for path in paths},
+                required=paths,
+            )
+
+        # Declare coverage during generation; existing validation still owns partial output.
+        return create_model(cls.__name__, __base__=cls,
+                            __config__=ConfigDict(json_schema_extra=require_file_slots))
+
+    @field_validator("reviews", mode="before")
+    @classmethod
+    def normalize_path_reviews(cls, value):
+        value = cls.decode_json_reviews(value)
+        if isinstance(value, dict):
+            if any(isinstance(review, dict) and review.get('file', path) != path
+                   for path, review in value.items()):
+                raise ValueError('Review file must match its path key')
+            return [dict(review, file=path) if isinstance(review, dict) else review
+                    for path, review in value.items()]
+        return value
+
+    @classmethod
+    def decode_json_reviews(cls, value):
+        """Normalize an encoded array without changing any review or finding."""
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            # Some providers include the enclosing object's final brace inside
+            # this string. Only that redundant delimiter is unambiguous.
+            decoded, end = json.JSONDecoder().raw_decode(value.lstrip())
+            if isinstance(decoded, list) and value.lstrip()[end:].strip() == "}":
+                return decoded
+            raise
 
 
 class ReviewFile(BaseModel):
@@ -67,13 +151,16 @@ class CrossFileIssue(BaseModel):
     title: str
     primary_file: str = Field(default="", description="The single most relevant file where this issue should be annotated")
     line: Optional[int] = Field(default=None, description="Line number in primary_file where the issue is most evident")
+    causalChangedLine: CausalLine = Field(default=None, description="HEAD line of the change causing an unchanged consequence in primary_file")
     codeSnippet: Optional[str] = Field(default=None, description="Verbatim code line from primary_file that anchors this issue")
     affected_files: List[str]
     description: str = Field(description="Concrete defect that remains in the post-change code; never a successful fix, praise, or optional standardization")
+    hypothesis: str = Field(default="", description="Concrete trigger, violated behavior and impact that exact source or relationships could disprove")
+    evidenceGaps: List[str] = Field(default_factory=list, description="Focused unresolved facts; missing optional evidence is unknown")
     evidence: str = Field(description="Visible post-change evidence proving the current harmful interaction")
     evidenceRefs: List[str] = Field(
         default_factory=list,
-        description="Stable Evidence ID values copied from retrieved context used by this issue",
+        description="Stable structural Evidence IDs visible to the invocation and used by this issue",
     )
     claimKind: str = Field(
         default="",
@@ -107,6 +194,30 @@ class CrossFileIssue(BaseModel):
     )
     business_impact: str = Field(description="Concrete behavior or operation that is currently broken")
     suggestion: str = Field(description="Code change still required; never work already present in the diff")
+
+    @field_validator("primary_file", "claimKind", "hypothesis", mode="before")
+    @classmethod
+    def normalize_null_empty_strings(cls, value):
+        """Apply the existing empty-string defaults to explicit JSON nulls."""
+        return "" if value is None else value
+
+    @field_validator("evidenceRefs", "coverageEvidenceRefs", "evidenceGaps", mode="before")
+    @classmethod
+    def normalize_null_empty_lists(cls, value):
+        """Apply the existing empty-list defaults to explicit JSON nulls."""
+        return [] if value is None else value
+
+    @field_validator("findingScope", mode="before")
+    @classmethod
+    def normalize_null_finding_scope(cls, value):
+        """Apply the existing concrete-defect default to explicit JSON null."""
+        return "CONCRETE_DEFECT" if value is None else value
+
+    @field_validator("coverageRegression", mode="before")
+    @classmethod
+    def normalize_null_coverage_regression(cls, value):
+        """Apply the existing non-regression default to explicit JSON null."""
+        return False if value is None else value
 
 
 class CrossFileAnalysisResult(BaseModel):

@@ -23,6 +23,7 @@ import org.rostilos.codecrow.core.service.SiteSettingsProvider;
 import org.rostilos.codecrow.security.oauth.TokenEncryptionService;
 import org.rostilos.codecrow.vcsclient.HttpAuthorizedClientFactory;
 import org.rostilos.codecrow.vcsclient.VcsClientProvider;
+import org.rostilos.codecrow.webserver.project.service.RepositoryIndexBootstrapService;
 import org.rostilos.codecrow.vcsclient.github.GitHubAppAuthService;
 import org.rostilos.codecrow.webserver.exception.IntegrationException;
 
@@ -55,6 +56,7 @@ class VcsIntegrationServiceGitHubSecurityTest {
     @Mock private OAuthStateService oAuthStateService;
     @Mock private SiteSettingsProvider siteSettingsProvider;
     @Mock private VcsProviderCleanupService providerCleanupService;
+    @Mock private RepositoryIndexBootstrapService repositoryIndexBootstrapService;
 
     private VcsIntegrationService service;
 
@@ -72,7 +74,8 @@ class VcsIntegrationServiceGitHubSecurityTest {
                 vcsClientProvider,
                 oAuthStateService,
                 siteSettingsProvider,
-                providerCleanupService
+                providerCleanupService,
+                repositoryIndexBootstrapService
         );
     }
 
@@ -263,8 +266,8 @@ class VcsIntegrationServiceGitHubSecurityTest {
     }
 
     @Test
-    @DisplayName("an account-level installation already used by another workspace is reusable")
-    void sharedInstallationReconnectsWithoutReturningToGitHubConfigure() throws Exception {
+    @DisplayName("one remaining installation still allows reinstalling the deleted account")
+    void canInstallOnAnotherAccountWhenOneInstallationRemains() throws Exception {
         Workspace workspace = mock(Workspace.class);
         when(workspace.getSlug()).thenReturn("acme");
         when(workspaceRepository.findById(10L)).thenReturn(Optional.of(workspace));
@@ -289,12 +292,6 @@ class VcsIntegrationServiceGitHubSecurityTest {
         when(authService.listInstallationsForUser("user-token"))
                 .thenReturn(java.util.List.of(installation));
         when(authService.listInstallationRequests()).thenReturn(java.util.List.of());
-        when(authService.getInstallationAccessToken(149447866L))
-                .thenReturn(new GitHubAppAuthService.InstallationToken(
-                        "installation-token",
-                        java.time.LocalDateTime.now().plusHours(1)));
-        when(encryptionService.encrypt("installation-token"))
-                .thenReturn("encrypted-installation-token");
         when(siteSettingsProvider.getBaseUrlSettings()).thenReturn(new BaseUrlSettingsDTO(
                 "https://api.codecrow.example",
                 "https://codecrow.example",
@@ -304,14 +301,41 @@ class VcsIntegrationServiceGitHubSecurityTest {
         var result = service.continueGitHubAppInstallation(
                 "user-token", 10L, 34L, "verification-state", authService);
 
-        assertThat(result.installUrl())
-                .isEqualTo("https://codecrow.example/integrations/app-installed"
-                        + "?provider=github&status=connected&workspace=acme&connectionId=34");
-        assertThat(result.installUrl()).doesNotContain("github.com");
-        assertThat(connection.getSetupStatus()).isEqualTo(EVcsSetupStatus.CONNECTED);
-        assertThat(connection.getInstallationId()).isEqualTo("149447866");
-        assertThat(connection.getExternalWorkspaceId()).isEqualTo("42");
-        assertThat(connection.getExternalWorkspaceSlug()).isEqualTo("octocat");
+        assertThat(result.installUrl()).isEqualTo("https://codecrow.example/dashboard/acme/hosting"
+                + "?tab=github&provider=github&existingInstallations=true&connectionId=34");
+        assertThat(connection.getGithubInstallationCandidates()).isEqualTo("149447866");
+        assertThat(connection.getSetupStatus()).isEqualTo(EVcsSetupStatus.PENDING);
+        when(siteSettingsProvider.getGitHubSettings()).thenReturn(new GitHubSettingsDTO(
+                "12345", null, "private-key", "webhook-secret", "codecrow", "client", "secret"));
+        when(oAuthStateService.generateState("github", 10L, 34L, null, OAuthStateService.GITHUB_INSTALL_NEW))
+                .thenReturn("new-install-state");
+        assertThat(service.getGitHubNewInstallationUrl(10L, 34L).installUrl())
+                .startsWith("https://github.com/login/oauth/authorize?")
+                .contains("state=new-install-state");
+
+        when(oAuthStateService.generateState("github", 10L, 34L, null, OAuthStateService.GITHUB_INSTALL_SELECT))
+                .thenReturn("selection-state");
+        when(authService.listInstallationRequests()).thenReturn(java.util.List.of(
+                new GitHubAppAuthService.InstallationRequestInfo(87L, 99L, "org", "Organization", 42L, "octocat", null)));
+        var install = service.continueGitHubNewInstallation("user-token", 10L, 34L, authService);
+        assertThat(install.installUrl()).isEqualTo("https://github.com/apps/codecrow/installations/new?state=selection-state");
+        assertThat(connection.getGithubInstallationRequestSnapshot()).isEqualTo("87");
+        assertThat(connection.getInstallationId()).isNull();
+        verify(authService, never()).getInstallationAccessToken(149447866L);
+    }
+
+    @Test
+    void anotherGitHubUserCannotContinueThePendingInstallation() throws Exception {
+        VcsConnection pending = pendingConnection(34L, null);
+        pending.setGithubInstallationCandidates("149447866");
+        pending.setGithubInstallationRequesterId("42");
+        when(connectionRepository.findByWorkspace_IdAndId(10L, 34L)).thenReturn(Optional.of(pending));
+        GitHubAppAuthService github = mock(GitHubAppAuthService.class);
+        when(github.getAuthenticatedUser("another-token")).thenReturn(new GitHubAppAuthService.UserInfo(43L, "other"));
+        assertThatThrownBy(() -> service.continueGitHubNewInstallation("another-token", 10L, 34L, github))
+                .isInstanceOf(IntegrationException.class).hasMessageContaining("account that started");
+        verify(github, never()).listInstallationRequests();
+        verifyNoInteractions(oAuthStateService);
     }
 
     @Test

@@ -26,6 +26,7 @@ import java.util.Base64;
 public class OAuthStateService {
 
     public static final String GITHUB_INSTALL_START = "github-install-start";
+    public static final String GITHUB_INSTALL_NEW = "github-install-new";
     public static final String GITHUB_INSTALL_SELECT = "github-install-select";
     public static final String GITHUB_INSTALL_VERIFY = "github-install-verify";
     

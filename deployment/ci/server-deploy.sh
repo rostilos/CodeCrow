@@ -1,189 +1,110 @@
-#!/bin/bash
-###############################################################################
-# server-deploy.sh — Runs ON THE LIVE SERVER via SSH from GitHub Actions.
-#
-# Expects docker-compose.prod.yml to be updated to point to GHCR.
-#
-# Flow:
-#   1. Pre-flight config checks
-#   2. Backup PostgreSQL database when web-server is deployed
-#   3. Pull selected Docker images from Registry
-#   4. Recreate selected services, or the full stack when all services are selected
-#   5. Verify health
-#   6. Cleanup old backups
-#
-# Usage:
-#   GITHUB_REPOSITORY_OWNER=username CODECROW_DEPLOY_SERVICES=web-frontend server-deploy.sh
-###############################################################################
+#!/usr/bin/env bash
+# Runs on the deployment host using the verified per-service release tags.
 set -euo pipefail
+umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DEPLOY_DIR="/opt/codecrow"
-CONFIG_DIR="$DEPLOY_DIR/config"
-BACKUP_DIR="$DEPLOY_DIR/backups"
-COMPOSE_FILE="$DEPLOY_DIR/docker-compose.prod.yml"
-source "$SCRIPT_DIR/service-selection.sh"
-
-# For GHCR pulling
-export GITHUB_REPOSITORY_OWNER="${GITHUB_REPOSITORY_OWNER:-codecrow}"
-export GITHUB_REPOSITORY_OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-REQUESTED_SERVICES="${CODECROW_DEPLOY_SERVICES:-all}"
-codecrow_resolve_services "$REQUESTED_SERVICES"
+DEPLOY_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET="${1:-production}"
+case "$TARGET" in
+  production) PROJECT="${CODECROW_DEPLOY_PROJECT:-codecrow}"; COMPOSE_NAME=prod ;;
+  stage) PROJECT=codecrow-staging; COMPOSE_NAME=stage ;;
+  *) echo "ERROR: Unknown deployment target." >&2; exit 1 ;;
+esac
+if [[ ! "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ || ( "$TARGET" == production && "$PROJECT" == codecrow-staging ) ]]; then
+  echo "ERROR: Invalid Compose project for $TARGET." >&2
+  exit 1
+fi
+source "$DEPLOY_DIR/service-selection.sh"
+codecrow_resolve_services "${CODECROW_DEPLOY_SERVICES:-all}"
 SELECTED_SERVICES=("${CODECROW_RESOLVED_SERVICES[@]}")
-SELECTED_SERVICES_LABEL="$(codecrow_join_services ", " "${SELECTED_SERVICES[@]}")"
-
-echo "=========================================="
-echo "  CodeCrow Server Deployment"
-echo "  $(date '+%Y-%m-%d %H:%M:%S')"
-echo "=========================================="
-echo "Selected services: $SELECTED_SERVICES_LABEL"
-
-# ── Pre-flight checks ─────────────────────────────────────────────────────
-
-if [ ! -f "$COMPOSE_FILE" ]; then
-  echo "ERROR: docker-compose.prod.yml not found: $COMPOSE_FILE"
-  exit 1
-fi
-
-# Check config files exist for selected services.
-MISSING_CONFIGS=0
-REQUIRED_CONFIGS=()
-
-if codecrow_includes_service "web-server" "${SELECTED_SERVICES[@]}"; then
-  REQUIRED_CONFIGS+=(
-    "$CONFIG_DIR/java-shared/application.properties"
-    "$CONFIG_DIR/java-shared/newrelic-web-server.yml"
-  )
-fi
-
-if codecrow_includes_service "pipeline-agent" "${SELECTED_SERVICES[@]}"; then
-  REQUIRED_CONFIGS+=(
-    "$CONFIG_DIR/java-shared/application.properties"
-    "$CONFIG_DIR/java-shared/newrelic-pipeline-agent.yml"
-  )
-fi
-
-if codecrow_includes_service "inference-orchestrator" "${SELECTED_SERVICES[@]}"; then
-  REQUIRED_CONFIGS+=(
-    "$CONFIG_DIR/inference-orchestrator/.env"
-    "$CONFIG_DIR/inference-orchestrator/newrelic.ini"
-  )
-fi
-
-if codecrow_includes_service "rag-pipeline" "${SELECTED_SERVICES[@]}"; then
-  REQUIRED_CONFIGS+=(
-    "$CONFIG_DIR/rag-pipeline/.env"
-    "$CONFIG_DIR/rag-pipeline/newrelic.ini"
-  )
-fi
-
-for cfg in "${REQUIRED_CONFIGS[@]}"; do
-  if [ ! -f "$cfg" ]; then
-    echo "ERROR: Missing config file: $cfg"
-    MISSING_CONFIGS=1
-  fi
-done
-if [ "$MISSING_CONFIGS" -eq 1 ]; then
-  echo "Aborting deployment due to missing config files."
-  exit 1
-fi
-
+export GITHUB_REPOSITORY_OWNER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER:?GITHUB_REPOSITORY_OWNER is required}" | tr '[:upper:]' '[:lower:]')"
 cd "$DEPLOY_DIR"
 
-# ── 1. Backup PostgreSQL database ─────────────────────────────────────────
-BACKUP_FILE=""
-if codecrow_includes_service "web-server" "${SELECTED_SERVICES[@]}" || [ "${CODECROW_FORCE_DB_BACKUP:-false}" = "true" ]; then
-  echo "--- 1. Backing up PostgreSQL database ---"
-  mkdir -p "$BACKUP_DIR"
-  BACKUP_TIMESTAMP=$(date '+%Y%m%d_%H%M%S')
-  BACKUP_FILE="$BACKUP_DIR/codecrow_pre_deploy_${BACKUP_TIMESTAMP}.sql.gz"
-
-  # Read DB credentials from .env (grep instead of source to avoid
-  # unbound-variable errors from passwords containing $ characters)
-  DB_NAME="codecrow_ai"
-  DB_USER="codecrow_user"
-  if [ -f "$DEPLOY_DIR/.env" ]; then
-    _val=$(grep -m1 '^POSTGRES_DB=' "$DEPLOY_DIR/.env" | cut -d'=' -f2- | tr -d '[:space:]') && [ -n "$_val" ] && DB_NAME="$_val"
-    _val=$(grep -m1 '^POSTGRES_USER=' "$DEPLOY_DIR/.env" | cut -d'=' -f2- | tr -d '[:space:]') && [ -n "$_val" ] && DB_USER="$_val"
-    unset _val
-  fi
-
-  if docker compose -f "$COMPOSE_FILE" ps --status running 2>/dev/null | grep -q postgres; then
-    docker compose -f "$COMPOSE_FILE" exec -T postgres \
-      pg_dump -U "$DB_USER" "$DB_NAME" | gzip > "$BACKUP_FILE"
-    BACKUP_SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
-    echo "  ✓ Database backed up: $BACKUP_FILE ($BACKUP_SIZE)"
-  else
-    echo "  ⚠ PostgreSQL not running — skipping backup (first deploy?)"
-  fi
-else
-  echo "--- 1. Skipping PostgreSQL backup (web-server not selected) ---"
+WORK_DIR="$(mktemp -d "$DEPLOY_DIR/.deploy-XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+if [[ "${CODECROW_GHCR_LOGIN_STDIN:-false}" == true ]]; then
+  export DOCKER_CONFIG="$WORK_DIR/docker"
+  mkdir -p "$DOCKER_CONFIG"
+  IFS= read -r REGISTRY_TOKEN
+  printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "${CODECROW_GHCR_USER:?CODECROW_GHCR_USER is required}" --password-stdin
+  unset REGISTRY_TOKEN
 fi
 
-# ── 2. Pull Docker images ─────────────────────────────────────────────────
-echo "--- 2. Pulling Docker images from registry ---"
-if codecrow_is_full_service_set "${SELECTED_SERVICES[@]}"; then
-  docker compose -f "$COMPOSE_FILE" pull
+IMAGE_ENV="$WORK_DIR/images.env"
+if [[ -f .images.env ]]; then
+  cp .images.env "$IMAGE_ENV"
 else
-  docker compose -f "$COMPOSE_FILE" pull "${SELECTED_SERVICES[@]}"
+  : > "$IMAGE_ENV"
 fi
-echo "  ✓ Images pulled"
-
-# ── 3. Start selected services ────────────────────────────────────────────
-if codecrow_is_full_service_set "${SELECTED_SERVICES[@]}"; then
-  echo "--- 3. Stopping existing services ---"
-  docker compose -f "$COMPOSE_FILE" down --remove-orphans 2>/dev/null || true
-  echo "  ✓ Services stopped"
-
-  echo "--- 4. Starting full stack ---"
-  UP_ARGS=(docker compose -f "$COMPOSE_FILE" up -d --no-build --wait)
-else
-  echo "--- 3. Recreating selected services ---"
-  UP_ARGS=(docker compose -f "$COMPOSE_FILE" up -d --no-build --wait "${SELECTED_SERVICES[@]}")
-fi
-
-if ! "${UP_ARGS[@]}"; then
-  echo ""
-  echo "  ✗ DEPLOYMENT FAILED — services did not become healthy!"
-  echo ""
-  echo "  Failing service logs:"
-  docker compose -f "$COMPOSE_FILE" ps --format json 2>/dev/null \
-    | grep -v '"Health":"healthy"' | head -5 || true
-  echo ""
-  echo "  Run manually to inspect:"
-  echo "    cd $DEPLOY_DIR && docker compose -f docker-compose.prod.yml logs ${SELECTED_SERVICES[*]}"
-  echo ""
-  if [ -n "$BACKUP_FILE" ] && [ -f "$BACKUP_FILE" ]; then
-    echo "  DB backup available for restore: $BACKUP_FILE"
-    echo "    Restore: gunzip -c $BACKUP_FILE | docker compose -f docker-compose.prod.yml exec -T postgres psql -U $DB_USER $DB_NAME"
-  fi
+TAG="${CODECROW_IMAGE_TAG:-}"
+if [[ -z "$TAG" && ! -s .images.env ]]; then
+  echo "ERROR: No deployed release exists. Build first or select an existing image_tag." >&2
   exit 1
 fi
-echo "  ✓ Selected services started and healthy"
+if [[ -n "$TAG" ]]; then
+  if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+    echo "ERROR: Invalid image tag." >&2
+    exit 1
+  fi
+  for service in "${SELECTED_SERVICES[@]}"; do
+    key="$(printf '%s' "$service" | tr '[:lower:]-' '[:upper:]_')_IMAGE_TAG"
+    # Preserve the deployed revisions of every unselected application service.
+    sed "/^${key}=/d" "$IMAGE_ENV" > "$WORK_DIR/next.env"
+    mv "$WORK_DIR/next.env" "$IMAGE_ENV"
+    printf '%s=%s\n' "$key" "$TAG" >> "$IMAGE_ENV"
+  done
+fi
+COMPOSE=(docker compose --project-name "$PROJECT" --env-file "$DEPLOY_DIR/.env" --env-file "$IMAGE_ENV" -f "$DEPLOY_DIR/docker-compose.$COMPOSE_NAME.yml")
 
-# ── 5. Verify health ──────────────────────────────────────────────────────
-echo "--- 5. Service status ---"
-if codecrow_is_full_service_set "${SELECTED_SERVICES[@]}"; then
-  docker compose -f "$COMPOSE_FILE" ps
-else
-  docker compose -f "$COMPOSE_FILE" ps "${SELECTED_SERVICES[@]}"
+if [[ "$TARGET" == production ]]; then
+  # A promoted stage release file may still contain stage-package tags. Require
+  # every application, including unselected dependencies, to have a prod tag.
+  for service in "${CODECROW_DEPLOYABLE_SERVICES[@]}"; do
+    key="$(printf '%s' "$service" | tr '[:lower:]-' '[:upper:]_')_IMAGE_TAG"
+    if ! grep -Eq "^${key}=production-[A-Za-z0-9_.-]+$" "$IMAGE_ENV"; then
+      echo "ERROR: No production tag pinned for $service. Build and deploy all services for the first production release." >&2
+      exit 1
+    fi
+  done
+fi
+echo "$TARGET deployment: $(codecrow_join_services ', ' "${SELECTED_SERVICES[@]}")"
+echo "Deployment directory: $DEPLOY_DIR"
+# Validate interpolation before changing running containers; do not log secrets.
+"${COMPOSE[@]}" config --quiet
+
+BACKUP_FILE=""
+if codecrow_includes_service web-server "${SELECTED_SERVICES[@]}"; then
+  if [[ -n "$("${COMPOSE[@]}" ps --status running -q postgres)" ]]; then
+    mkdir -p backups
+    BACKUP_FILE="$DEPLOY_DIR/backups/codecrow_${TARGET}_pre_deploy_$(date '+%Y%m%d_%H%M%S').sql.gz"
+    # Use the running database container's credentials, including on credential edits.
+    "${COMPOSE[@]}" exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > "$WORK_DIR/database.sql.gz"
+    mv "$WORK_DIR/database.sql.gz" "$BACKUP_FILE"
+    echo "$TARGET database backup: $BACKUP_FILE"
+  else
+    echo "$TARGET PostgreSQL is not running; no pre-deploy backup exists."
+  fi
 fi
 
-# ── 6. Cleanup old backups ────────────────────────────────────────────────
-echo "--- 6. Cleaning up old backups ---"
+# Pull before recreation. Dependency tags come from the per-service release file.
+"${COMPOSE[@]}" pull --include-deps "${SELECTED_SERVICES[@]}"
+# Recreate selected apps so mounted runtime configuration is reloaded. Compose
+# starts their dependencies as needed; no stack-wide down or volume deletion.
+if ! "${COMPOSE[@]}" up -d --no-build --force-recreate --wait --wait-timeout "${CODECROW_DEPLOY_WAIT_SECONDS:-600}" "${SELECTED_SERVICES[@]}"; then
+  echo "ERROR: $TARGET services did not become healthy; inspect the statuses below." >&2
+  "${COMPOSE[@]}" ps --all || true
+  echo "Inspect: cd $DEPLOY_DIR && docker compose -p $PROJECT --env-file .env --env-file .images.env -f docker-compose.$COMPOSE_NAME.yml logs ${SELECTED_SERVICES[*]}"
+  [[ -z "$BACKUP_FILE" ]] || echo "Database backup: $BACKUP_FILE"
+  echo "The last successful .images.env is retained. A failed update can leave a partially updated stack; no automatic database rollback is performed."
+  exit 1
+fi
 
-# Cleanup old DB backups (keep last 10)
-mkdir -p "$BACKUP_DIR"
-cd "$BACKUP_DIR"
-ls -1t *.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
-echo "  ✓ Old backups pruned"
-
-# ── 7. Prune dangling images ─────────────────────────────────────────────
-echo "--- 7. Pruning old Docker images ---"
-docker image prune -f --filter "until=24h" 2>/dev/null || true
-echo "  ✓ Pruned"
-
-echo ""
-echo "=========================================="
-echo "  Deployment complete for: $SELECTED_SERVICES_LABEL"
-echo "=========================================="
+"${COMPOSE[@]}" ps "${SELECTED_SERVICES[@]}"
+mv "$IMAGE_ENV" "$DEPLOY_DIR/.images.env"
+# Retain the ten most recent successful backups in this deployment directory only.
+shopt -s nullglob
+BACKUPS=("$DEPLOY_DIR"/backups/codecrow_${TARGET}_pre_deploy_*.sql.gz)
+if (( ${#BACKUPS[@]} > 10 )); then
+  rm -f -- "${BACKUPS[@]:0:${#BACKUPS[@]}-10}"
+fi
+echo "$TARGET deployment complete. Deployed image tags: $DEPLOY_DIR/.images.env"

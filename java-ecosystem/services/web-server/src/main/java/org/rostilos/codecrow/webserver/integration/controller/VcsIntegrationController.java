@@ -273,6 +273,19 @@ public class VcsIntegrationController {
                 integrationService.listGitHubInstallationCandidates(workspaceId, connectionId));
     }
 
+    @GetMapping("/connections/{connectionId}/new-installation-url")
+    @HasOwnerOrAdminRights
+    public ResponseEntity<InstallUrlResponse> getNewInstallationUrl(
+            @PathVariable String workspaceSlug,
+            @PathVariable String provider,
+            @PathVariable Long connectionId) {
+        if (parseProvider(provider) != EVcsProvider.GITHUB) {
+            throw new IntegrationException("Installation selection is supported only for GitHub App connections");
+        }
+        Long workspaceId = workspaceService.getWorkspaceBySlug(workspaceSlug).getId();
+        return ResponseEntity.ok(integrationService.getGitHubNewInstallationUrl(workspaceId, connectionId));
+    }
+
     /**
      * Continue user-scoped verification for one explicitly selected existing
      * GitHub App installation.

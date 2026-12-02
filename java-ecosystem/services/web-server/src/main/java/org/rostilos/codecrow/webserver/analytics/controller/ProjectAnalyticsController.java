@@ -1,14 +1,15 @@
 package org.rostilos.codecrow.webserver.analytics.controller;
 
-import org.rostilos.codecrow.core.dto.analysis.AnalysisItemDTO;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
+import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
-import org.rostilos.codecrow.security.annotations.HasOwnerOrAdminRights;
+import org.rostilos.codecrow.security.annotations.IsWorkspaceReviewer;
 import org.rostilos.codecrow.security.annotations.IsWorkspaceMember;
 import org.rostilos.codecrow.webserver.analysis.dto.response.AnalysesHistoryResponse;
+import org.rostilos.codecrow.webserver.analysis.dto.response.AnalysisReportResponse;
 import org.rostilos.codecrow.webserver.analysis.dto.response.IssueStatusUpdateResponse;
 import org.rostilos.codecrow.webserver.analysis.service.AnalysisService;
 import org.rostilos.codecrow.webserver.analytics.service.ProjectAnalyticsService;
@@ -16,8 +17,6 @@ import org.rostilos.codecrow.webserver.project.service.ProjectService;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
 import org.rostilos.codecrow.webserver.workspace.service.WorkspaceService;
-import org.springframework.data.domain.Page;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -119,11 +118,20 @@ public class ProjectAnalyticsController {
 
         DetailedStatsResponse resp = new DetailedStatsResponse();
 
-        //TODO: service method to avoid code duplication
+        var history = projectAnalyticsService.getRecentReportAnalyses(projectId, branch);
+        resp.setRecentAnalyses(history.stream().map(a -> {
+            DetailedStatsResponse.RecentAnalysis recent = new DetailedStatsResponse.RecentAnalysis();
+            recent.setDate(a.getCreatedAt() == null ? null : a.getCreatedAt().toString());
+            recent.setTotalIssues(a.getTotalIssues());
+            recent.setTargetBranch(a.getBranchName());
+            recent.setSourceBranch(a.getSourceBranchName());
+            recent.setStatus(mapStatus(a.getStatus()));
+            return recent;
+        }).toList());
+        resp.setTrend(projectAnalyticsService.calculateTrend(projectId, branch, timeframeDays));
+
         if (branch != null && !branch.isBlank()) {
-            org.rostilos.codecrow.core.service.BranchService.BranchStats stats = projectAnalyticsService.getBranchStats(projectId, branch);
-            List<org.rostilos.codecrow.core.model.branch.BranchIssue> branchIssues = projectAnalyticsService.getBranchIssues(projectId, branch);
-            List<CodeAnalysis> history = projectAnalyticsService.getBranchAnalysisHistory(projectId, branch);
+            var stats = projectAnalyticsService.getBranchStats(projectId, branch);
 
             resp.setTotalIssues((int) stats.getTotalIssues());
             resp.setCriticalIssues((int) stats.getHighSeverityCount());
@@ -143,78 +151,22 @@ public class ProjectAnalyticsController {
                 resp.setLastAnalysisDate(stats.getLastAnalysisDate().toString());
             }
 
-            String trend = projectAnalyticsService.calculateTrend(projectId, branch, timeframeDays);
-            resp.setTrend(trend);
-
-            Map<String, Integer> issuesByType = new HashMap<>();
-            issuesByType.put("security", 0);
-            issuesByType.put("quality", 0);
-            issuesByType.put("performance", 0);
-            issuesByType.put("style", 0);
-            issuesByType.put("bug_risk", 0);
-            issuesByType.put("documentation", 0);
-            issuesByType.put("best_practices", 0);
-            issuesByType.put("error_handling", 0);
-            issuesByType.put("testing", 0);
-            issuesByType.put("architecture", 0);
-
-            for (org.rostilos.codecrow.core.model.branch.BranchIssue bi : branchIssues) {
-                if (bi.isResolved()) continue;
-                // Use BranchIssue's own field — never dereference to CodeAnalysisIssue
-                if (bi.getIssueCategory() == null) continue;
-                String catKey = bi.getIssueCategory().name().toLowerCase();
-                if (catKey.equals("code_quality")) catKey = "quality";
-                issuesByType.merge(catKey, 1, Integer::sum);
-            }
+            Map<String, Integer> issuesByType = emptyIssueCategories();
+            stats.getCategoryCounts().forEach((category, count) ->
+                    issuesByType.put(categoryKey(category.name()), count.intValue()));
             resp.setIssuesByType(issuesByType);
 
-            List<DetailedStatsResponse.RecentAnalysis> recent = history.stream()
-                    .limit(10)
-                    .map(a -> {
-                        DetailedStatsResponse.RecentAnalysis r = new DetailedStatsResponse.RecentAnalysis();
-                        r.setDate(a.getCreatedAt() == null ? null : a.getCreatedAt().toString());
-                        r.setTotalIssues(a.getTotalIssues());
-                        r.setTargetBranch(a.getBranchName());
-                        r.setSourceBranch(a.getSourceBranchName());
-                        r.setStatus(mapStatus(a.getStatus()));
-                        return r;
-                    })
-                    .toList();
-            resp.setRecentAnalyses(recent);
-
-            List<DetailedStatsResponse.TopFile> topFiles = new ArrayList<>();
-            List<Object[]> problematic = stats.getMostProblematicFiles();
-            if (problematic != null) {
-                for (Object[] row : problematic) {
-                    if (row == null || row.length < 2) continue;
-                    String file = row[0] == null ? "unknown" : String.valueOf(row[0]);
-                    int cnt = 0;
-                    try {
-                        cnt = row[1] instanceof Number ? ((Number) row[1]).intValue() : Integer.parseInt(String.valueOf(row[1]));
-                    } catch (Exception ignored) {}
-                    DetailedStatsResponse.TopFile tf = new DetailedStatsResponse.TopFile();
-                    tf.setFile(file);
-                    tf.setIssues(cnt);
-
-                    Optional<org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity> max = branchIssues.stream()
-                            .filter(bi -> !bi.isResolved())
-                            .filter(bi -> file.equals(bi.getFilePath()))
-                            .map(org.rostilos.codecrow.core.model.branch.BranchIssue::getSeverity)
-                            .filter(Objects::nonNull)
-                            .sorted(Comparator.comparingInt(ProjectAnalyticsController::severityRank))
-                            .findFirst();
-                    String sev = "medium";
-                    if (max.isPresent()) {
-                        org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity s = max.get();
-                        if (s == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.HIGH) sev = "critical";
-                        else if (s == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.MEDIUM) sev = "medium";
-                        else if (s == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.LOW) sev = "low";
-                    }
-                    tf.setSeverity(sev);
-                    topFiles.add(tf);
-                }
-            }
-            resp.setTopFiles(topFiles);
+            resp.setTopFiles(stats.getMostProblematicFiles().stream().map(row -> {
+                DetailedStatsResponse.TopFile file = new DetailedStatsResponse.TopFile();
+                file.setFile((String) row[0]);
+                file.setIssues(((Number) row[1]).intValue());
+                file.setSeverity(switch (((Number) row[2]).intValue()) {
+                    case 3 -> "critical";
+                    case 1 -> "low";
+                    default -> "medium";
+                });
+                return file;
+            }).toList());
 
             Map<String, DetailedStatsResponse.BranchStat> branchMap = new HashMap<>();
             DetailedStatsResponse.BranchStat bs = new DetailedStatsResponse.BranchStat();
@@ -245,49 +197,16 @@ public class ProjectAnalyticsController {
                 (int) stats.getLowSeverityCount()
             ));
 
-            Optional<CodeAnalysis> latestOpt = projectAnalyticsService.findLatestAnalysis(projectId);
-            latestOpt.ifPresent(latest ->
-                    resp.setLastAnalysisDate(latest.getUpdatedAt() == null ? null : latest.getUpdatedAt().toString()));
+            if (!history.isEmpty() && history.get(0).getUpdatedAt() != null) {
+                resp.setLastAnalysisDate(history.get(0).getUpdatedAt().toString());
+            }
 
-            String trend = projectAnalyticsService.calculateTrend(projectId, null, timeframeDays);
-            resp.setTrend(trend);
-
-            // Issues by category — aggregate GROUP BY query instead of iterating all issues
-            Map<String, Integer> issuesByType = new HashMap<>();
-            issuesByType.put("security", 0);
-            issuesByType.put("quality", 0);
-            issuesByType.put("performance", 0);
-            issuesByType.put("style", 0);
-            issuesByType.put("bug_risk", 0);
-            issuesByType.put("documentation", 0);
-            issuesByType.put("best_practices", 0);
-            issuesByType.put("error_handling", 0);
-            issuesByType.put("testing", 0);
-            issuesByType.put("architecture", 0);
-
+            Map<String, Integer> issuesByType = emptyIssueCategories();
             for (Object[] row : codeAnalysisIssueRepository.countOpenByProjectIdGroupedByCategory(projectId)) {
                 if (row[0] == null) continue;
-                String catKey = row[0].toString().toLowerCase();
-                if (catKey.equals("code_quality")) catKey = "quality";
-                issuesByType.put(catKey, ((Number) row[1]).intValue());
+                issuesByType.put(categoryKey(row[0].toString()), ((Number) row[1]).intValue());
             }
             resp.setIssuesByType(issuesByType);
-
-            // Recent analyses — paginated query (top 10 only, not all history)
-            Page<CodeAnalysis> recentPage = codeAnalysisRepository.findByProjectIdOrderByCreatedAtDesc(
-                    projectId, PageRequest.of(0, 10));
-            List<DetailedStatsResponse.RecentAnalysis> recent = recentPage.getContent().stream()
-                    .map(a -> {
-                        DetailedStatsResponse.RecentAnalysis r = new DetailedStatsResponse.RecentAnalysis();
-                        r.setDate(a.getCreatedAt() == null ? null : a.getCreatedAt().toString());
-                        r.setTotalIssues(a.getTotalIssues());
-                        r.setTargetBranch(a.getBranchName());
-                        r.setSourceBranch(a.getSourceBranchName());
-                        r.setStatus(mapStatus(a.getStatus()));
-                        return r;
-                    })
-                    .toList();
-            resp.setRecentAnalyses(recent);
 
             // Top files — targeted severity lookup only for the problematic files
             List<DetailedStatsResponse.TopFile> topFiles = new ArrayList<>();
@@ -337,7 +256,7 @@ public class ProjectAnalyticsController {
 
             // Branch stats — one row per branch from efficient query
             Map<String, DetailedStatsResponse.BranchStat> branchMap = new HashMap<>();
-            for (CodeAnalysis a : codeAnalysisRepository.findLatestAnalysisPerBranch(projectId)) {
+            for (var a : codeAnalysisRepository.findLatestAnalysisPerBranch(projectId)) {
                 String branchName = a.getBranchName() == null ? "unknown" : a.getBranchName();
                 DetailedStatsResponse.BranchStat bst = new DetailedStatsResponse.BranchStat();
                 bst.setTotalIssues(a.getTotalIssues());
@@ -360,18 +279,27 @@ public class ProjectAnalyticsController {
             @PathVariable String projectNamespace,
             @RequestParam(name = "page", defaultValue = "1") int page,
             @RequestParam(name = "pageSize", defaultValue = "20") int pageSize,
-            @RequestParam(name = "branch", required = false) String branch
+            @RequestParam(name = "branch", required = false) String branch,
+            @RequestParam(name = "prNumber", required = false) Long prNumber,
+            @RequestParam(name = "status", required = false) AnalysisStatus status
     ) {
         Long workspaceId = workspaceService.getWorkspaceBySlug(workspaceSlug).getId();
         Project project = projectService.getProjectByWorkspaceAndNamespace(workspaceId, projectNamespace);
-        List<CodeAnalysis> analyses = projectAnalyticsService.getAnalysisHistory(project.getId(), branch);
+        return ResponseEntity.ok(projectAnalyticsService.getReportHistory(
+                project.getId(), branch, prNumber, status, page, pageSize));
+    }
 
-        List<AnalysisItemDTO> items = analyses.stream()
-                .map(AnalysisItemDTO::fromEntity)
-                .toList();
-
-        AnalysesHistoryResponse resp = new AnalysesHistoryResponse(items);
-        return ResponseEntity.ok(resp);
+    @GetMapping("/history/{analysisId}")
+    public ResponseEntity<AnalysisReportResponse> getAnalysisReport(
+            @PathVariable String workspaceSlug,
+            @PathVariable String projectNamespace,
+            @PathVariable Long analysisId
+    ) {
+        Long workspaceId = workspaceService.getWorkspaceBySlug(workspaceSlug).getId();
+        Project project = projectService.getProjectByWorkspaceAndNamespace(workspaceId, projectNamespace);
+        return projectAnalyticsService.getAnalysisReport(project.getId(), analysisId)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
     /**
@@ -420,7 +348,7 @@ public class ProjectAnalyticsController {
      * Update a single issue's status
      */
     @PutMapping("/issues/{issueId}/status")
-    @HasOwnerOrAdminRights
+    @IsWorkspaceReviewer
     public ResponseEntity<IssueStatusUpdateResponse> updateIssueStatus(
             @PathVariable String workspaceSlug,
             @PathVariable String projectNamespace,
@@ -469,7 +397,7 @@ public class ProjectAnalyticsController {
      * Update multiple issues' status at once
      */
     @PutMapping("/issues/bulk-status")
-    @HasOwnerOrAdminRights
+    @IsWorkspaceReviewer
     public ResponseEntity<BulkStatusUpdateResponse> bulkUpdateIssueStatus(
             @PathVariable String workspaceSlug,
             @PathVariable String projectNamespace,
@@ -522,6 +450,19 @@ public class ProjectAnalyticsController {
         return ResponseEntity.ok(response);
     }
 
+    private static Map<String, Integer> emptyIssueCategories() {
+        Map<String, Integer> counts = new HashMap<>();
+        for (String category : List.of("security", "quality", "performance", "style", "bug_risk",
+                "documentation", "best_practices", "error_handling", "testing", "architecture")) {
+            counts.put(category, 0);
+        }
+        return counts;
+    }
+
+    private static String categoryKey(String category) {
+        return category.equals("CODE_QUALITY") ? "quality" : category.toLowerCase(Locale.ROOT);
+    }
+
     private static int severityRank(IssueSeverity s) {
         if (s == IssueSeverity.HIGH) return 1;
         if (s == IssueSeverity.MEDIUM) return 2;
@@ -535,6 +476,8 @@ public class ProjectAnalyticsController {
             case ACCEPTED:
             case REJECTED:
                 return "completed";
+            case PARTIAL:
+                return "partial";
             case ERROR:
                 return "failed";
             case PENDING:

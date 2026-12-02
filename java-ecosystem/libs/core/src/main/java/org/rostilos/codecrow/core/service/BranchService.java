@@ -3,14 +3,16 @@ package org.rostilos.codecrow.core.service;
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.branch.BranchIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
+import org.rostilos.codecrow.core.model.codeanalysis.IssueCategory;
+import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchRepository;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Service
 @Transactional
@@ -44,49 +46,38 @@ public class BranchService {
         Optional<Branch> branchOpt = branchRepository.findByProjectIdAndBranchName(projectId, branchName);
 
         if (branchOpt.isEmpty()) {
-            return new BranchStats(0, 0, 0, 0, 0, 0, 0, new ArrayList<>(), null, null);
+            return new BranchStats(0, 0, 0, 0, 0, 0, 0, List.of(), Map.of(), null, null);
         }
 
         Branch branch = branchOpt.get();
-        List<BranchIssue> issues = branchIssueRepository.findByBranchId(branch.getId());
-
-        List<Object[]> mostProblematicFiles = getMostProblematicFiles(issues);
-
-        // Calculate counts directly from issues list for accuracy
-        long openCount = issues.stream().filter(i -> !i.isResolved()).count();
-        long resolvedCount = issues.stream().filter(BranchIssue::isResolved).count();
-        long highCount = issues.stream().filter(i -> i.getSeverity() == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.HIGH && !i.isResolved()).count();
-        long mediumCount = issues.stream().filter(i -> i.getSeverity() == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.MEDIUM && !i.isResolved()).count();
-        long lowCount = issues.stream().filter(i -> i.getSeverity() == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.LOW && !i.isResolved()).count();
-        long infoCount = issues.stream().filter(i -> i.getSeverity() == org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity.INFO && !i.isResolved()).count();
+        Map<IssueSeverity, Long> severityCounts = new EnumMap<>(IssueSeverity.class);
+        Map<IssueCategory, Long> categoryCounts = new EnumMap<>(IssueCategory.class);
+        long openCount = 0;
+        long resolvedCount = 0;
+        for (Object[] row : branchIssueRepository.countByBranchIdGroupedByStatusSeverityAndCategory(branch.getId())) {
+            long count = ((Number) row[3]).longValue();
+            if ((Boolean) row[0]) {
+                resolvedCount += count;
+            } else {
+                openCount += count;
+                if (row[1] != null) severityCounts.merge((IssueSeverity) row[1], count, Long::sum);
+                if (row[2] != null) categoryCounts.merge((IssueCategory) row[2], count, Long::sum);
+            }
+        }
 
         return new BranchStats(
                 openCount,
-                highCount,
-                mediumCount,
-                lowCount,
-                infoCount,
+                severityCounts.getOrDefault(IssueSeverity.HIGH, 0L),
+                severityCounts.getOrDefault(IssueSeverity.MEDIUM, 0L),
+                severityCounts.getOrDefault(IssueSeverity.LOW, 0L),
+                severityCounts.getOrDefault(IssueSeverity.INFO, 0L),
                 resolvedCount,
                 1L,
-                mostProblematicFiles,
+                branchIssueRepository.findMostProblematicFiles(branch.getId(), PageRequest.of(0, 10)),
+                categoryCounts,
                 branch.getUpdatedAt(),
                 branch.getCreatedAt()
         );
-    }
-
-    private List<Object[]> getMostProblematicFiles(List<BranchIssue> issues) {
-        Map<String, Long> fileIssueCounts = issues.stream()
-                .filter(bi -> !bi.isResolved())
-                .collect(Collectors.groupingBy(
-                        bi -> bi.getFilePath() != null ? bi.getFilePath() : "unknown",
-                        Collectors.counting()
-                ));
-
-        return fileIssueCounts.entrySet().stream()
-                .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
-                .limit(10)
-                .map(entry -> new Object[]{entry.getKey(), entry.getValue()})
-                .toList();
     }
 
     public List<CodeAnalysis> getBranchAnalysisHistory(Long projectId, String branchName) {
@@ -102,12 +93,13 @@ public class BranchService {
         private final long resolvedCount;
         private final long totalAnalyses;
         private final List<Object[]> mostProblematicFiles;
+        private final Map<IssueCategory, Long> categoryCounts;
         private final java.time.OffsetDateTime lastAnalysisDate;
         private final java.time.OffsetDateTime firstAnalysisDate;
 
         public BranchStats(long totalIssues, long highSeverityCount, long mediumSeverityCount,
                           long lowSeverityCount, long infoSeverityCount, long resolvedCount, long totalAnalyses,
-                          List<Object[]> mostProblematicFiles,
+                          List<Object[]> mostProblematicFiles, Map<IssueCategory, Long> categoryCounts,
                           java.time.OffsetDateTime lastAnalysisDate,
                           java.time.OffsetDateTime firstAnalysisDate) {
             this.totalIssues = totalIssues;
@@ -118,6 +110,7 @@ public class BranchService {
             this.resolvedCount = resolvedCount;
             this.totalAnalyses = totalAnalyses;
             this.mostProblematicFiles = mostProblematicFiles;
+            this.categoryCounts = categoryCounts;
             this.lastAnalysisDate = lastAnalysisDate;
             this.firstAnalysisDate = firstAnalysisDate;
         }
@@ -129,6 +122,7 @@ public class BranchService {
         public long getInfoSeverityCount() { return infoSeverityCount; }
         public long getResolvedCount() { return resolvedCount; }
         public long getTotalAnalyses() { return totalAnalyses; }
+        public Map<IssueCategory, Long> getCategoryCounts() { return categoryCounts; }
         public List<Object[]> getMostProblematicFiles() { return mostProblematicFiles; }
         public java.time.OffsetDateTime getLastAnalysisDate() { return lastAnalysisDate; }
         public java.time.OffsetDateTime getFirstAnalysisDate() { return firstAnalysisDate; }

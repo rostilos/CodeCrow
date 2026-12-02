@@ -1,229 +1,103 @@
-###############################################################################
-# CodeCrow CI/CD Pipeline
-#
-# Triggers: manual dispatch only
-#
-# Flow:
-#   1. Checkout code (with submodules)
-#   2. Build & test Java artifacts when selected images need them
-#   3. Build selected Docker images
-#   4. Push images to GHCR
-#   5. SSH into server and run deployment script for selected services
-#
-# Required GitHub Secrets:
-#   DEPLOY_SSH_KEY              — Private SSH key for env
-#   DEPLOY_HOST                 — Server IP
-#   DEPLOY_USER                 — SSH user
-#   DEPLOY_HOST_FINGERPRINT     — Server SSH host key (ssh-keyscan -H <ip>)
-#   ENV_INFERENCE_ORCHESTRATOR  — Contents of inference-orchestrator/.env
-#   ENV_RAG_PIPELINE            — Contents of rag-pipeline/.env
-#   ENV_WEB_FRONTEND            — Contents of frontend/.env
-#   GHCR_PAT                    — GitHub Personal Access Token for GHCR (optional, uses GITHUB_TOKEN if not set)
-###############################################################################
-
+# GitHub environment production must have required reviewers.
 name: Deploy to Production
+run-name: Production main + frontend ${{ inputs.frontend_branch || 'main' }} (${{ inputs.services || 'all' }})
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
+      frontend_branch:
+        description: Frontend branch to build
+        type: string
+        default: main
       services:
-        description: "Services to deploy: all, java, python, frontend, or comma-separated service names"
-        required: false
-        default: "all"
+        description: all, java, python, frontend, or comma-separated service names
+        type: string
+        default: all
       skip_build:
-        description: "Skip build (deploy existing images on server)"
-        required: false
-        default: "false"
+        description: Redeploy previously built production images
+        type: boolean
+        default: false
+      image_tag:
+        description: Existing production release tag (empty reuses deployed tags)
+        type: string
+        default: ""
 
 concurrency:
   group: production-deploy
   cancel-in-progress: false
 
-env:
-  DEPLOY_PATH: /opt/codecrow
-
 permissions:
   contents: read
-  packages: write
-  checks: write
 
 jobs:
-  python-tests:
-    name: Python Tests (${{ matrix.label }})
-    runs-on: ubuntu-latest
-    if: github.event.inputs.skip_build != 'true'
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - test_group: rag
-            label: RAG and plugin contracts
-            requirements: python-ecosystem/rag-pipeline/requirements.txt
-          - test_group: inference
-            label: Inference and review quality
-            requirements: python-ecosystem/inference-orchestrator/src/requirements.test.txt
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: ${{ matrix.requirements }}
-
-      - name: Install Python test dependencies
-        env:
-          PYTHON_TEST_GROUP: ${{ matrix.test_group }}
-        run: |
-          chmod +x deployment/ci/install-python-test-dependencies.sh
-          deployment/ci/install-python-test-dependencies.sh
-
-      - name: Run Python test group
-        env:
-          PYTHON_TEST_GROUP: ${{ matrix.test_group }}
-        run: |
-          chmod +x deployment/ci/python-tests.sh
-          deployment/ci/python-tests.sh
-
-      - name: Publish Python test results
-        if: always()
-        continue-on-error: true
-        uses: dorny/test-reporter@v1
-        with:
-          name: Python Tests (${{ matrix.label }})
-          path: .ci-test-results/python/*.xml
-          reporter: java-junit
-
-      - name: Upload Python test reports
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-test-reports-${{ matrix.test_group }}
-          path: .ci-test-results/python/
-          retention-days: 7
-
-  build:
-    name: Build & Test → Docker Images
-    runs-on: ubuntu-latest
-    if: github.event.inputs.skip_build != 'true'
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          fetch-depth: 0
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-          cache: maven
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: network=host
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and Push (ci-build.sh)
-        env:
-          ENV_INFERENCE_ORCHESTRATOR: ${{ secrets.ENV_INFERENCE_ORCHESTRATOR }}
-          ENV_RAG_PIPELINE: ${{ secrets.ENV_RAG_PIPELINE }}
-          ENV_WEB_FRONTEND: ${{ secrets.ENV_WEB_FRONTEND }}
-          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
-          CODECROW_DEPLOY_SERVICES: ${{ github.event.inputs.services || 'all' }}
-        run: |
-          chmod +x deployment/ci/ci-build.sh
-          deployment/ci/ci-build.sh
-
-      - name: Publish test results
-        if: always()
-        continue-on-error: true
-        uses: dorny/test-reporter@v1
-        with:
-          name: Java Tests
-          path: java-ecosystem/**/target/*-reports/TEST-*.xml
-          reporter: java-junit
-
-      - name: Upload CI logs and test reports
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-logs-and-test-reports
-          path: |
-            .ci-logs/
-            java-ecosystem/**/target/surefire-reports/
-            java-ecosystem/**/target/failsafe-reports/
-          retention-days: 7
+  release:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy-build.yml
+    permissions:
+      contents: read
+      packages: write
+    secrets:
+      SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+      ENV_WEB_FRONTEND: ${{ secrets.ENV_WEB_FRONTEND }}
+    with:
+      target: production
+      backend_ref: ${{ github.sha }}
+      frontend_branch: ${{ inputs.frontend_branch || 'main' }}
+      services: ${{ inputs.services || 'all' }}
+      skip_build: ${{ inputs.skip_build || false }}
+      image_tag: ${{ inputs.image_tag || '' }}
 
   deploy:
-    name: Deploy to Server
+    name: Deploy production release
+    needs: release
+    if: ${{ github.ref == 'refs/heads/main' && needs.release.outputs.source_sha != '' }}
     runs-on: ubuntu-latest
-    needs: [build, python-tests]
-    if: >-
-      always() &&
-      (
-        (
-          needs.build.result == 'success' &&
-          needs.python-tests.result == 'success'
-        ) ||
-        github.event.inputs.skip_build == 'true'
-      )
-    timeout-minutes: 15
     environment: production
-
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    timeout-minutes: 20
     steps:
-      - name: Checkout (for compose file + deploy script)
-        uses: actions/checkout@v4
-
-      - name: Setup SSH
-        run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # Use pre-registered host fingerprint instead of ssh-keyscan (MITM-safe)
-          # Generate with:  ssh-keyscan -H <server-ip> 2>/dev/null
-          echo "${{ secrets.DEPLOY_HOST_FINGERPRINT }}" >> ~/.ssh/known_hosts
-
-      - name: Upload docker-compose.prod.yml and deploy script
-        run: |
-          scp -i ~/.ssh/deploy_key \
-            deployment/docker-compose.prod.yml \
-            deployment/ci/server-deploy.sh \
-            deployment/ci/service-selection.sh \
-            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${{ env.DEPLOY_PATH }}/
-
-      - name: Deploy on server
+      # An absent or unprotected environment must never silently allow deployment.
+      - name: Verify production approval
+        shell: bash
         env:
-          DEPLOY_SERVICES: ${{ github.event.inputs.services || 'all' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          DEPLOY_SERVICES_QUOTED=$(printf '%q' "$DEPLOY_SERVICES")
-          REPO_OWNER_QUOTED=$(printf '%q' "${{ github.repository_owner }}")
-          ssh -i ~/.ssh/deploy_key \
-            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
-            "chmod +x ${{ env.DEPLOY_PATH }}/server-deploy.sh && GITHUB_REPOSITORY_OWNER=$REPO_OWNER_QUOTED CODECROW_DEPLOY_SERVICES=$DEPLOY_SERVICES_QUOTED ${{ env.DEPLOY_PATH }}/server-deploy.sh"
-
-      - name: Verify deployment
-        run: |
-          ssh -i ~/.ssh/deploy_key \
-            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
-            "cd ${{ env.DEPLOY_PATH }} && docker compose -f docker-compose.prod.yml ps --format 'table {{.Name}}\t{{.Status}}'"
-
-      - name: Cleanup SSH key
-        if: always()
-        run: rm -f ~/.ssh/deploy_key
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "::error::Start a new workflow run to request fresh production approval. Select an existing image tag to retry without rebuilding."
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e 'any(.[]; .state == "approved" and any(.environments[]; .name == "production"))' >/dev/null; then
+            echo "::error::No production approval was recorded. Configure Required reviewers on the production environment."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.source_sha }}
+      - name: Upload production configuration and deploy
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/codecrow' }}
+          DEPLOY_PROJECT_NAME: ${{ vars.DEPLOY_PROJECT_NAME }}
+          ENV_DEPLOYMENT: ${{ secrets.ENV_DEPLOYMENT }}
+          ENV_JAVA_SHARED: ${{ secrets.ENV_JAVA_SHARED }}
+          ENV_INFERENCE_ORCHESTRATOR: ${{ secrets.ENV_INFERENCE_ORCHESTRATOR }}
+          ENV_RAG_PIPELINE: ${{ secrets.ENV_RAG_PIPELINE }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          DEPLOY_GHCR_USER: ${{ vars.DEPLOY_GHCR_USER }}
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          CODECROW_DEPLOY_SERVICES: ${{ inputs.services || 'all' }}
+          CODECROW_IMAGE_TAG: ${{ needs.release.outputs.image_tag }}
+        run: bash deployment/ci/deploy.sh

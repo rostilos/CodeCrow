@@ -5,6 +5,7 @@ import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.model.project.ProjectAiConnectionBinding;
 import org.rostilos.codecrow.core.model.project.config.ProjectConfig;
 import org.rostilos.codecrow.core.model.project.config.AnalysisProfileConfig;
+import org.rostilos.codecrow.core.model.project.config.RagConfig;
 import org.rostilos.codecrow.core.model.vcs.*;
 import org.rostilos.codecrow.core.model.vcs.config.cloud.BitbucketCloudConfig;
 import org.rostilos.codecrow.core.model.workspace.Workspace;
@@ -31,6 +32,7 @@ import org.rostilos.codecrow.vcsclient.model.VcsRepository;
 import org.rostilos.codecrow.vcsclient.model.VcsRepositoryPage;
 import org.rostilos.codecrow.vcsclient.model.VcsWorkspace;
 import org.rostilos.codecrow.webserver.integration.dto.request.RepoOnboardRequest;
+import org.rostilos.codecrow.webserver.project.service.RepositoryIndexBootstrapService;
 import org.rostilos.codecrow.webserver.exception.GitHubInstallationRecoveryException;
 import org.rostilos.codecrow.webserver.exception.IntegrationException;
 import org.rostilos.codecrow.webserver.integration.dto.response.*;
@@ -99,6 +101,7 @@ public class VcsIntegrationService {
     private final OAuthStateService oAuthStateService;
     private final SiteSettingsProvider siteSettingsProvider;
     private final VcsProviderCleanupService providerCleanupService;
+    private final RepositoryIndexBootstrapService repositoryIndexBootstrapService;
     
     public VcsIntegrationService(
             VcsConnectionRepository connectionRepository,
@@ -112,7 +115,8 @@ public class VcsIntegrationService {
             VcsClientProvider vcsClientProvider,
             OAuthStateService oAuthStateService,
             SiteSettingsProvider siteSettingsProvider,
-            VcsProviderCleanupService providerCleanupService
+            VcsProviderCleanupService providerCleanupService,
+            RepositoryIndexBootstrapService repositoryIndexBootstrapService
     ) {
         this.connectionRepository = connectionRepository;
         this.bindingRepository = bindingRepository;
@@ -127,6 +131,7 @@ public class VcsIntegrationService {
         this.oAuthStateService = oAuthStateService;
         this.siteSettingsProvider = siteSettingsProvider;
         this.providerCleanupService = providerCleanupService;
+        this.repositoryIndexBootstrapService = repositoryIndexBootstrapService;
     }
     
     /**
@@ -588,26 +593,30 @@ public class VcsIntegrationService {
         if (stateData == null
                 || !EVcsProvider.GITHUB.getId().equals(stateData.providerId())
                 || !workspaceId.equals(stateData.workspaceId())
-                || !OAuthStateService.GITHUB_INSTALL_START.equals(stateData.purpose())) {
+                || !(OAuthStateService.GITHUB_INSTALL_START.equals(stateData.purpose())
+                    || OAuthStateService.GITHUB_INSTALL_NEW.equals(stateData.purpose()))) {
             throw new IntegrationException("Invalid or expired GitHub installation state");
         }
 
         TokenResponse tokens = exchangeGitHubCode(code);
+        GitHubAppAuthService authService = createGitHubAppAuthService();
+        if (OAuthStateService.GITHUB_INSTALL_NEW.equals(stateData.purpose())) {
+            return continueGitHubNewInstallation(tokens.accessToken(), workspaceId, stateData.connectionId(), authService);
+        }
         return continueGitHubAppInstallation(
-                tokens.accessToken(), workspaceId, stateData.connectionId(), state);
+                tokens.accessToken(), workspaceId, stateData.connectionId(), state, authService);
     }
 
-    InstallUrlResponse continueGitHubAppInstallation(
-            String userAccessToken,
-            Long workspaceId,
-            Long requestedConnectionId,
-            String responseState) throws GeneralSecurityException, IOException {
-        return continueGitHubAppInstallation(
-                userAccessToken,
-                workspaceId,
-                requestedConnectionId,
-                responseState,
-                createGitHubAppAuthService());
+    InstallUrlResponse continueGitHubNewInstallation(
+            String userAccessToken, Long workspaceId, Long connectionId, GitHubAppAuthService authService)
+            throws GeneralSecurityException, IOException {
+        VcsConnection pending = getGitHubCandidateSelection(workspaceId, connectionId);
+        var requester = authService.getAuthenticatedUser(userAccessToken);
+        if (!String.valueOf(requester.id()).equals(pending.getGithubInstallationRequesterId())) {
+            throw new IntegrationException("Sign in with the GitHub account that started this connection.");
+        }
+        snapshotGitHubInstallationRequests(pending, requester.id(), authService);
+        return gitHubAccountInstallationUrl(workspaceId, pending.getId());
     }
 
     InstallUrlResponse continueGitHubAppInstallation(
@@ -621,11 +630,6 @@ public class VcsIntegrationService {
                 reusableInstallations = authService.listInstallationsForUser(userAccessToken).stream()
                 .filter(installation -> !isPersonalInstallationForAnotherUser(installation, requester.id()))
                 .toList();
-        Set<String> existingRequestIds = authService.listInstallationRequests().stream()
-                .filter(request -> request.requesterId() == requester.id())
-                .map(request -> String.valueOf(request.requestId()))
-                .collect(Collectors.toCollection(TreeSet::new));
-
         Workspace workspace = workspaceRepository.findById(workspaceId)
                 .orElseThrow(() -> new IntegrationException("Workspace not found"));
         VcsConnection pending = null;
@@ -657,8 +661,7 @@ public class VcsIntegrationService {
         pending.setGithubBindingVerifiedAt(null);
         pending.setGithubInstallationRequestId(null);
         pending.setGithubInstallationRequesterId(String.valueOf(requester.id()));
-        pending.setGithubInstallationRequestSnapshot(String.join(",", existingRequestIds));
-        pending.setGithubInstallationRequestStartedAt(LocalDateTime.now());
+        snapshotGitHubInstallationRequests(pending, requester.id(), authService);
         pending.setGithubInstallationCandidates(reusableInstallations.isEmpty()
                 ? null
                 : reusableInstallations.stream()
@@ -666,26 +669,7 @@ public class VcsIntegrationService {
                         .collect(Collectors.joining(",")));
         pending = connectionRepository.save(pending);
 
-        if (reusableInstallations.size() == 1) {
-            var installation = reusableInstallations.get(0);
-            VcsConnection activated = activateGitHubAppConnection(
-                    pending,
-                    installation.installationId(),
-                    installation.accountId(),
-                    installation.accountLogin(),
-                    installation.accountType(),
-                    authService);
-            String successUrl = siteSettingsProvider.getBaseUrlSettings().frontendUrl()
-                    + "/integrations/app-installed?provider=github"
-                    + "&status=connected"
-                    + "&workspace=" + URLEncoder.encode(workspace.getSlug(), StandardCharsets.UTF_8)
-                    + "&connectionId=" + activated.getId();
-            log.info("Reconciled existing GitHub installation {} for connection {} in workspace {}",
-                    installation.installationId(), activated.getId(), workspaceId);
-            return new InstallUrlResponse(successUrl, EVcsProvider.GITHUB.getId(), responseState);
-        }
-
-        if (reusableInstallations.size() > 1) {
+        if (!reusableInstallations.isEmpty()) {
             String selectionUrl = siteSettingsProvider.getBaseUrlSettings().frontendUrl()
                     + "/dashboard/" + URLEncoder.encode(workspace.getSlug(), StandardCharsets.UTF_8)
                     + "/hosting?tab=github&provider=github&existingInstallations=true&connectionId="
@@ -695,18 +679,50 @@ public class VcsIntegrationService {
             return new InstallUrlResponse(selectionUrl, EVcsProvider.GITHUB.getId(), responseState);
         }
 
+        return gitHubAccountInstallationUrl(workspaceId, pending.getId());
+    }
+
+    private void snapshotGitHubInstallationRequests(
+            VcsConnection pending, long requesterId, GitHubAppAuthService authService)
+            throws GeneralSecurityException, IOException {
+        Set<String> existingRequestIds = authService.listInstallationRequests().stream()
+                .filter(request -> request.requesterId() == requesterId)
+                .map(request -> String.valueOf(request.requestId()))
+                .collect(Collectors.toCollection(TreeSet::new));
+        pending.setGithubInstallationRequestSnapshot(String.join(",", existingRequestIds));
+        pending.setGithubInstallationRequestStartedAt(LocalDateTime.now());
+    }
+
+    public InstallUrlResponse getGitHubNewInstallationUrl(Long workspaceId, Long connectionId) {
+        getGitHubCandidateSelection(workspaceId, connectionId);
+        return getGitHubUserAuthorizationUrl(
+                workspaceId, connectionId, null, OAuthStateService.GITHUB_INSTALL_NEW);
+    }
+
+    private VcsConnection getGitHubCandidateSelection(Long workspaceId, Long connectionId) {
+        VcsConnection pending = getConnection(workspaceId, connectionId);
+        if (pending.getProviderType() != EVcsProvider.GITHUB
+                || pending.getConnectionType() != EVcsConnectionType.APP
+                || pending.getSetupStatus() != EVcsSetupStatus.PENDING
+                || pending.getGithubInstallationRequestId() != null
+                || pending.getGithubInstallationRequesterId() == null
+                || parseInstallationCandidates(pending).isEmpty()) {
+            throw new IntegrationException("Start GitHub installation selection again from this workspace.");
+        }
+        return pending;
+    }
+
+    private InstallUrlResponse gitHubAccountInstallationUrl(Long workspaceId, Long connectionId) {
         String selectionState = oAuthStateService.generateState(
                 EVcsProvider.GITHUB.getId(),
                 workspaceId,
-                pending.getId(),
+                connectionId,
                 null,
                 OAuthStateService.GITHUB_INSTALL_SELECT);
         String installUrl = "https://github.com/apps/" +
                 siteSettingsProvider.getGitHubSettings().slug() +
                 "/installations/new?state=" +
                 URLEncoder.encode(selectionState, StandardCharsets.UTF_8);
-        log.info("Bound GitHub installation selection {} in workspace {} to requester {}",
-                pending.getId(), workspaceId, requester.login());
         return new InstallUrlResponse(installUrl, EVcsProvider.GITHUB.getId(), selectionState);
     }
 
@@ -1536,8 +1552,8 @@ public class VcsIntegrationService {
                     return new VcsRepositoryListDTO(List.of(), 1, 1, 0, 0, false, false);
                 }
                 
-                boolean isOnboarded = bindingRepository.existsByProviderAndExternalRepoId(
-                        connection.getProviderType(), repo.id());
+                boolean isOnboarded = bindingRepository.existsByWorkspace_IdAndVcsConnection_IdAndExternalRepoId(
+                        workspaceId, connectionId, repo.id());
                 
                 List<VcsRepositoryListDTO.VcsRepositoryDTO> items = List.of(
                         VcsRepositoryListDTO.VcsRepositoryDTO.fromModel(repo, isOnboarded)
@@ -1605,8 +1621,8 @@ public class VcsIntegrationService {
             throw new IntegrationException("Repository not found: " + effectiveRepoId);
         }
         
-        boolean isOnboarded = bindingRepository.existsByProviderAndExternalRepoId(
-                connection.getProviderType(), repo.id());
+        boolean isOnboarded = bindingRepository.existsByWorkspace_IdAndVcsConnection_IdAndExternalRepoId(
+                workspaceId, connectionId, repo.id());
         
         return VcsRepositoryListDTO.VcsRepositoryDTO.fromModel(repo, isOnboarded);
     }
@@ -1699,7 +1715,7 @@ public class VcsIntegrationService {
         }
         
         // Check if already onboarded using the stable UUID
-        if (bindingRepository.existsByProviderAndExternalRepoId(provider, repo.id())) {
+        if (bindingRepository.existsByWorkspace_IdAndVcsConnection_IdAndExternalRepoId(workspaceId, connection.getId(), repo.id())) {
             throw new IntegrationException("Repository is already onboarded");
         }
         
@@ -1774,6 +1790,8 @@ public class VcsIntegrationService {
         
         binding.setWebhooksConfigured(webhooksConfigured);
         VcsRepoBinding savedBinding = bindingRepository.save(binding);
+        project.setVcsRepoBinding(savedBinding);
+        repositoryIndexBootstrapService.enqueueAfterCommit(project);
         
         log.info("Onboarded repository {} to project {} in workspace {}", 
                 repo.fullName(), project.getId(), workspaceId);
@@ -1812,6 +1830,7 @@ public class VcsIntegrationService {
         }
         
         ProjectConfig config = new ProjectConfig(false, mainBranch);
+        config.setRagConfig(new RagConfig(true, mainBranch));
         config.setAnalysisProfile(new AnalysisProfileConfig(
                 request.getProjectType(), request.getSourceRoot()));
         // Ensure main branch is always in analysis patterns

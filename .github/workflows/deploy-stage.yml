@@ -1,0 +1,90 @@
+# Staging is independent of deploy.yml, production packages and production secrets.
+# Setup and all STAGE_* keys: /docs/developer/configuration#staging-deployment
+name: Deploy to Stage
+run-name: Stage ${{ inputs.branch || 'stage' }} + frontend ${{ inputs.frontend_branch || 'stage' }} (${{ inputs.services || 'all' }})
+
+on:
+  push:
+    branches: [stage]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Backend branch to deploy
+        type: string
+        default: stage
+      frontend_branch:
+        description: Frontend branch to build (defaults to stage)
+        type: string
+        default: stage
+      services:
+        description: all, java, python, frontend, or comma-separated service names
+        type: string
+        default: all
+      skip_build:
+        description: Redeploy existing staging images without building or testing
+        type: boolean
+        default: false
+      image_tag:
+        description: Existing staging tag for skip_build (empty reuses deployed service tags)
+        type: string
+        default: ""
+
+concurrency:
+  group: stage-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: ./.github/workflows/deploy-build.yml
+    permissions:
+      contents: read
+      packages: write
+    secrets:
+      STAGE_SOURCE_TOKEN: ${{ secrets.STAGE_SOURCE_TOKEN }}
+      STAGE_ENV_WEB_FRONTEND: ${{ secrets.STAGE_ENV_WEB_FRONTEND }}
+    with:
+      target: stage
+      backend_ref: ${{ github.event_name == 'push' && github.sha || inputs.branch || 'stage' }}
+      frontend_branch: ${{ inputs.frontend_branch || 'stage' }}
+      services: ${{ inputs.services || 'all' }}
+      skip_build: ${{ inputs.skip_build || false }}
+      image_tag: ${{ inputs.image_tag || '' }}
+
+  deploy:
+    name: Deploy staging release
+    needs: release
+    if: ${{ needs.release.outputs.source_sha != '' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.source_sha }}
+      - name: Upload staging configuration and deploy
+        env:
+          STAGE_DEPLOY_SSH_KEY: ${{ secrets.STAGE_DEPLOY_SSH_KEY }}
+          STAGE_DEPLOY_HOST: ${{ secrets.STAGE_DEPLOY_HOST }}
+          STAGE_DEPLOY_USER: ${{ secrets.STAGE_DEPLOY_USER }}
+          STAGE_DEPLOY_HOST_FINGERPRINT: ${{ secrets.STAGE_DEPLOY_HOST_FINGERPRINT }}
+          STAGE_DEPLOY_PORT: ${{ vars.STAGE_DEPLOY_PORT || '22' }}
+          STAGE_DEPLOY_PATH: ${{ vars.STAGE_DEPLOY_PATH || '/opt/codecrow-staging' }}
+          STAGE_ENV_DEPLOYMENT: ${{ secrets.STAGE_ENV_DEPLOYMENT }}
+          STAGE_ENV_JAVA_SHARED: ${{ secrets.STAGE_ENV_JAVA_SHARED }}
+          STAGE_ENV_INFERENCE_ORCHESTRATOR: ${{ secrets.STAGE_ENV_INFERENCE_ORCHESTRATOR }}
+          STAGE_ENV_RAG_PIPELINE: ${{ secrets.STAGE_ENV_RAG_PIPELINE }}
+          STAGE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.STAGE_GITHUB_APP_PRIVATE_KEY }}
+          STAGE_GHCR_PAT: ${{ secrets.STAGE_GHCR_PAT }}
+          STAGE_GHCR_USER: ${{ vars.STAGE_GHCR_USER }}
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          CODECROW_DEPLOY_SERVICES: ${{ inputs.services || 'all' }}
+          CODECROW_IMAGE_TAG: ${{ needs.release.outputs.image_tag }}
+        run: bash deployment/ci/deploy-stage.sh

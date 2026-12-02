@@ -16,7 +16,46 @@ import java.util.Optional;
 public interface PullRequestRepository extends JpaRepository<PullRequest, Long> {
     List<PullRequest> findByProject_Id(Long workspaceId);
     List<PullRequest> findByProject_IdOrderByPrNumberDesc(Long projectId);
-    Page<PullRequest> findByProject_IdOrderByPrNumberDesc(Long projectId, Pageable pageable);
+    @Query("""
+            SELECT pr FROM PullRequest pr
+            WHERE pr.project.id = :projectId
+              AND (:prId IS NULL OR pr.id = :prId)
+              AND (:prNumber IS NULL OR pr.prNumber = :prNumber)
+              AND (:search = ''
+                   OR LOCATE(:search, CAST(pr.prNumber AS string)) > 0
+                   OR LOCATE(:search, LOWER(pr.sourceBranchName)) > 0
+                   OR LOCATE(:search, LOWER(pr.targetBranchName)) > 0
+                   OR LOCATE(:search, LOWER(pr.commitHash)) > 0)
+            ORDER BY pr.prNumber DESC NULLS LAST, pr.id DESC
+            """)
+    Page<PullRequest> searchProjectPullRequests(Long projectId, String search, Long prId, Long prNumber,
+                                               Pageable pageable);
+
+    @Query(value = """
+            SELECT COALESCE(pr.target_branch_name, 'unknown') AS "branchName",
+                   CASE WHEN bool_or(latest.analysis_result = 'FAILED') THEN 'FAILED'
+                        WHEN bool_and(latest.analysis_result = 'PASSED') THEN 'PASSED'
+                        ELSE 'SKIPPED' END AS "analysisResult"
+            FROM pull_request pr
+            JOIN LATERAL (
+                SELECT a.analysis_result
+                FROM code_analysis a
+                WHERE a.project_id = pr.project_id AND a.pr_number = pr.pr_number
+                  AND a.status <> 'PARTIAL' AND a.pr_version IS NOT NULL
+                ORDER BY a.pr_version DESC, a.id DESC
+                LIMIT 1
+            ) latest ON latest.analysis_result IS NOT NULL
+            WHERE pr.project_id = :projectId
+              AND COALESCE(pr.target_branch_name, 'unknown') IN (:branches)
+            GROUP BY COALESCE(pr.target_branch_name, 'unknown')
+            """, nativeQuery = true)
+    List<BranchResult> findBranchResults(Long projectId, List<String> branches);
+
+    interface BranchResult {
+        String getBranchName();
+        String getAnalysisResult();
+    }
+
     Optional<PullRequest> findByPrNumberAndProject_id(Long prId, Long projectId);
     List<PullRequest> findByProject_IdAndPrNumberIn(Long projectId, List<Long> prNumbers);
     void deleteByProject_Id(Long projectId);

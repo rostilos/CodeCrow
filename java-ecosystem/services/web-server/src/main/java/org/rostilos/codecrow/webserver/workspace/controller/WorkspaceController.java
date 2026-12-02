@@ -27,8 +27,6 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
-//TODO: invite + accept via email
-
 @CrossOrigin(origins = "*", maxAge = 3600)
 @RestController
 @RequestMapping("/api/workspace")
@@ -70,10 +68,26 @@ public class WorkspaceController {
             @PathVariable String workspaceSlug,
             @Valid @RequestBody InviteRequest request
     ) {
-        workspaceService.inviteToWorkspace(userDetails.getId(), workspaceSlug, request.username(),
-                request.role() == null ? null : EWorkspaceRole.valueOf(request.role().toUpperCase()));
-        return ResponseEntity.ok(new MessageResponse("User successfully added to workspace!"));
+        boolean byUsername = request.username() != null && !request.username().isBlank();
+        boolean byEmail = request.email() != null && !request.email().isBlank();
+        if (byUsername == byEmail) {
+            throw new IllegalArgumentException("Provide either a username or an email address");
+        }
 
+        EWorkspaceRole role = request.role() == null ? null : EWorkspaceRole.valueOf(request.role().toUpperCase());
+        if (byEmail) {
+            workspaceService.inviteToWorkspaceByEmail(workspaceSlug, request.email(), role);
+            return ResponseEntity.ok(new MessageResponse("Invitation created. Access starts after acceptance."));
+        }
+        workspaceService.inviteToWorkspace(userDetails.getId(), workspaceSlug, request.username(), role);
+        return ResponseEntity.ok(new MessageResponse("User successfully added to workspace!"));
+    }
+
+    @DeleteMapping("/{workspaceSlug}/invite/{memberId}")
+    @HasOwnerOrAdminRights
+    public ResponseEntity<Void> revokeInvite(@PathVariable String workspaceSlug, @PathVariable Long memberId) {
+        workspaceService.revokeInvite(workspaceSlug, memberId);
+        return ResponseEntity.noContent().build();
     }
 
     @DeleteMapping("/{workspaceSlug}/member/remove")
@@ -108,11 +122,15 @@ public class WorkspaceController {
     @PreAuthorize("isAuthenticated()")
     public ResponseEntity<WorkspaceMemberDTO> acceptInvite(
             @AuthenticationPrincipal UserDetailsImpl userDetails,
-            @PathVariable String workspaceSlug
+            @PathVariable String workspaceSlug,
+            @RequestBody(required = false) AcceptInviteRequest request
     ) {
-        WorkspaceMember wm = workspaceService.acceptInvite(userDetails.getId(), workspaceSlug);
+        WorkspaceMember wm = workspaceService.acceptInvite(
+                userDetails.getId(), workspaceSlug, request == null ? null : request.token());
         return ResponseEntity.ok(WorkspaceMemberDTO.fromEntity(wm));
     }
+
+    public record AcceptInviteRequest(String token) {}
 
     @GetMapping("/{workspaceSlug}/members")
     @HasOwnerOrAdminRights
