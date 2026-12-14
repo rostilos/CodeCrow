@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from model.dtos import ReviewRequestDto
 from service.review.snapshot_identity import (
+    exact_base_graph_binding,
     resolve_exact_structural_base_revision,
 )
 
@@ -214,11 +215,4 @@ def rag_response_error(
 def has_exact_base_binding(request: ReviewRequestDto) -> bool:
     """Whether the request names one immutable target-head graph generation."""
 
-    return all(
-        isinstance(value, str) and bool(value.strip())
-        for value in (
-            resolve_exact_structural_base_revision(request),
-            getattr(request, "ragCollectionTarget", None),
-            getattr(request, "ragBaseGenerationManifestSha256", None),
-        )
-    )
+    return exact_base_graph_binding(request) is not None

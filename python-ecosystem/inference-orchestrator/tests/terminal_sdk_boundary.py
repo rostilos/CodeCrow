@@ -257,6 +257,50 @@ async def exercise_native_openai_review():
     assert all(body['max_completion_tokens'] == 512 for _, body in requests[1:])
 
 
+async def exercise_native_stage_two_limits():
+    from llm.llm_factory import _provider_transport_settings
+    from model.dtos import ReviewRequestDto
+    from model.multi_stage import ReviewPlan
+    from service.review.execution_scheduler import FairReviewScheduler, review_execution
+    from service.review.inference_usage import current_inference_usage
+    from service.review.orchestrator.stage_2_cross_file import execute_stage_2_cross_file
+
+    request = ReviewRequestDto(projectId=1, projectVcsWorkspace='workspace', projectVcsRepoSlug='repo',
+        projectWorkspace='workspace', projectNamespace='project', aiProvider='OPENAI', aiModel='unlisted',
+        aiApiKey='offline-key', changedFiles=['header.css'], currentCommitHash='a' * 40)
+    plan = ReviewPlan(analysis_summary='style change', file_groups=[])
+    answer = {'pr_risk_level': 'LOW', 'cross_file_issues': [], 'pr_recommendation': 'PASS', 'confidence': 'HIGH'}
+    calls = []
+    def respond(http_request):
+        body = json.loads(http_request.content)
+        calls.append((body['max_completion_tokens'], 'response_format' in body))
+        if body['max_completion_tokens'] > limit:
+            return httpx.Response(400, json={'error': {'message': 'Output cap too large',
+                'code': 'invalid_value', 'param': 'max_completion_tokens'}})
+        if recover and 'response_format' in body:
+            return httpx.Response(400, json={'error': {'message': 'Schema rejected',
+                'code': 'invalid_json_schema', 'param': 'response_format'}})
+        return httpx.Response(200, json={'id': 'review', 'object': 'chat.completion', 'model': body['model'],
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': json.dumps(answer)}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        settings = {**_provider_transport_settings(), 'http_async_client': http}
+        with patch('llm.llm_factory._provider_transport_settings', return_value=settings):
+            model = LLMFactory.create_llm(request.aiModel, request.aiProvider, request.aiApiKey)
+        for profile, limit, recover in [(None, 128_000, False), ({'max_output_tokens': 32768}, 32768, True)]:
+            model.profile = profile
+            calls.clear()
+            with review_execution(FairReviewScheduler(1), asyncio.Semaphore(1)):
+                result = await execute_stage_2_cross_file(model, request, [], plan)
+                assert result.cross_file_issues == []
+                decision = next(d for d in current_inference_usage()['decisions'] if d['kind'] == 'stage_2_result')
+                assert decision['completed'] == 1 and decision['failed'] == 0
+            assert calls == ([(limit, True), (limit, False)] if recover else [(limit, True)])
+            assert model._get_request_payload('review', reasoning={'effort': 'low'},
+                max_tokens=131_072)['max_output_tokens'] == limit
+            assert model._get_request_payload('review', max_tokens=4096)['max_completion_tokens'] == 4096
+
+
 async def exercise_lost_provider_response():
     from openai import APITimeoutError
     for base_url in ('https://openrouter.ai/api/v1', 'https://api.openai.com/v1', 'https://api.runware.ai/v1'):
@@ -382,6 +426,7 @@ async def exercise_runware_responses():
 
 
 async def main():
+    await exercise_native_stage_two_limits()
     await exercise_native_openai_review()
     await exercise_native_openrouter_routing()
     await exercise_lost_provider_response()

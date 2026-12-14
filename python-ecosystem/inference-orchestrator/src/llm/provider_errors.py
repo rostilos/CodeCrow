@@ -1,12 +1,24 @@
 """Distinguish uncertain execution from a completed response needing repair."""
 import httpx
 import math
+import re
 import time
 from email.utils import parsedate_to_datetime
 
 
 RATE_LIMIT_MAX_RETRIES = 8
 RATE_LIMIT_MAX_WAIT_SECONDS = 180.0
+
+
+def bad_request_diagnostics(error: Exception) -> str:
+    """Keep SDK identifiers without logging provider messages, prompts or nested paths."""
+    def identifier(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) else "unknown"
+
+    code = identifier(getattr(error, "code", None))
+    param = getattr(error, "param", None)
+    field = re.split(r"[.\[]", param, maxsplit=1)[0] if isinstance(param, str) else None
+    return f"code={code} param={identifier(field)}"
 
 
 def is_quota_exhausted(error: Exception) -> bool:

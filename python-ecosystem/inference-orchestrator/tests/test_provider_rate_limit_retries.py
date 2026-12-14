@@ -27,6 +27,27 @@ def rejection(status=429, headers=None, body=None):
 
 
 @pytest.mark.asyncio
+async def test_bad_request_logs_only_provider_identifiers_without_replaying(caplog):
+    error = RuntimeError("private source and credentials")
+    error.status_code = 400
+    error.code = "invalid_value"
+    error.param = "max_completion_tokens"
+    invoke = AsyncMock(side_effect=error)
+    with scheduler.review_execution(scheduler.FairReviewScheduler(1), asyncio.Semaphore(1)):
+        with pytest.raises(RuntimeError):
+            await scheduler.invoke_review_model("stage_2", invoke, "private prompt")
+        invoke.assert_awaited_once()
+        assert "stage=stage_2 status=400 code=invalid_value param=max_completion_tokens" in caplog.text
+        error.code = "private\nvalue"
+        error.param = "response_format.json_schema.private"
+        with pytest.raises(RuntimeError):
+            await scheduler.invoke_review_model("stage_2", invoke, "private prompt")
+        assert invoke.await_count == 2
+        assert "code=unknown param=response_format" in caplog.text
+        assert "private" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_rejections_back_off_release_capacity_and_count_every_attempt(monkeypatch):
     capacity = scheduler.FairReviewScheduler(1)
     events, waits = [], []

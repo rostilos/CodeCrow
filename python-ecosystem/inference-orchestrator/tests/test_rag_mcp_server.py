@@ -388,3 +388,15 @@ async def test_graph_detail_enum_normalizes_provider_alias_before_tool_dispatch(
     })
     assert fake.calls[-1]["detail_level"] == "minimal"
     assert fake.closed
+
+
+@pytest.mark.asyncio
+async def test_structural_relations_omit_older_seed(monkeypatch):
+    fake = _FakeRagClient()
+    monkeypatch.setattr(rag_mcp_server, "RagClient", lambda: fake)
+    monkeypatch.setenv("CODECROW_RAG_MCP_REVISION", "target")
+    monkeypatch.setenv("CODECROW_RAG_MCP_BASE_GENERATION_REVISION", "older")
+
+    result = await rag_mcp_server.get_structural_relations(["src/example.py"])
+    assert result["status"] == "unavailable"
+    assert not fake.calls

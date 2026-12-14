@@ -177,3 +177,36 @@ async def test_relation_briefing_sends_cross_bound_target_revision():
         rag_client.explore_review_context.await_args.kwargs["base_revision"]
         == "target-b"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed, use_base", [("older-seed", False), ("target-b", True), (None, True)])
+async def test_seed_revision_only_limits_target_graph_reads(monkeypatch, seed, use_base):
+    from service.review.change_graph import ChangeGraph
+    from service.review.orchestrator import stage_1_file_review
+
+    request = _request(ragBaseGenerationRevision=seed, useMcpTools=True)
+    client = MagicMock()
+    client.query_code_graph = AsyncMock(return_value=dict(
+        snapshot=dict(revision="target-b", generationManifestSha256="a" * 64), results=[]))
+    client.query_review_graph = AsyncMock(return_value=dict(
+        snapshot=dict(sourceRevision="source-head", generationManifestSha256="b" * 64), results=[]))
+    graph = ChangeGraph(request, [dict(path="src/a.py", changeType="modified")], client)
+    await graph.collect(["src/a.py"])
+
+    assert not graph.diagnostics
+    assert client.query_code_graph.await_count == (2 if use_base else 0)
+    assert client.query_review_graph.await_count == 2
+    proposed = client.query_review_graph.await_args.kwargs
+    assert proposed["base_revision"] == "target-b"
+    assert proposed["base_generation_revision"] == seed
+    assert has_exact_base_binding(request) is use_base
+    assert has_exact_proposed_tree_binding(request)
+    if not use_base:
+        assert dict(snapshot="base", reason="seed_revision_differs_from_target") in graph.omissions
+
+    batch = AsyncMock(return_value=[])
+    monkeypatch.setattr(stage_1_file_review, "create_smart_batches_async", batch)
+    await stage_1_file_review.create_smart_batches_wrapper([], None, request, client)
+    assert batch.await_args.kwargs["rag_client"] is (client if use_base else None)
+    assert bool(batch.await_args.kwargs["structural_binding"]) is use_base

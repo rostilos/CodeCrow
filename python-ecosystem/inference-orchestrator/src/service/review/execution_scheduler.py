@@ -16,7 +16,10 @@ import os
 import time
 from typing import Any, Callable, Iterator
 
-from llm.provider_errors import is_quota_exhausted, rate_limit_retry_delay, RATE_LIMIT_MAX_RETRIES, RATE_LIMIT_MAX_WAIT_SECONDS
+from llm.provider_errors import (
+    RATE_LIMIT_MAX_RETRIES, RATE_LIMIT_MAX_WAIT_SECONDS,
+    bad_request_diagnostics, is_quota_exhausted, rate_limit_retry_delay,
+)
 from service.review.inference_usage import InferenceUsage, _SPECIALIST, _ACTIVE_USAGE, _ACTIVE_CALL, record_model_response, record_compute_decision, usage_events_enabled
 
 logger = logging.getLogger(__name__)
@@ -247,6 +250,11 @@ async def review_model_slot(stage: str):
             yield
         except BaseException as error:
             outcome = type(error).__name__
+            if getattr(error, "status_code", None) == 400:
+                logger.warning(
+                    "Provider rejected review request: project=%s PR=%s stage=%s status=400 %s",
+                    execution.project_id, execution.pull_request_id, stage, bad_request_diagnostics(error),
+                )
             cause = error
             seen = set()
             while cause is not None and id(cause) not in seen:

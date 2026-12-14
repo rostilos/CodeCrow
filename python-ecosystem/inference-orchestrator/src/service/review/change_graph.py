@@ -11,7 +11,7 @@ import json
 import logging
 import posixpath
 
-from service.review.snapshot_identity import resolve_exact_structural_base_revision
+from service.review.snapshot_identity import resolve_exact_structural_base_revision, target_graph_revision
 from service.review.execution_scheduler import review_context_slot
 
 logger = logging.getLogger(__name__)
@@ -201,7 +201,8 @@ class ChangeGraph:
         self._slots = asyncio.Semaphore(4)
         base = resolve_exact_structural_base_revision(request)
         self.base_binding = dict(workspace=request.projectWorkspace, project=request.projectNamespace,
-            branch=request.targetBranchName, repository_revision=base,
+            branch=request.targetBranchName,
+            repository_revision=target_graph_revision(base, request.ragBaseGenerationRevision),
             repository_generation_manifest_sha256=request.ragBaseGenerationManifestSha256,
             collection_target=request.ragCollectionTarget)
         self.review_binding = dict(workspace=request.projectWorkspace, project=request.projectNamespace,
@@ -525,7 +526,10 @@ class ChangeGraph:
             self.completed.add((path, snapshot))
             return
         if not self._has_binding(snapshot):
-            omission = dict(snapshot=snapshot, reason='snapshot_not_available')
+            reason = 'snapshot_not_available'
+            if snapshot == 'base' and self.review_binding['base_revision'] and not self.base_binding['repository_revision']:
+                reason = 'seed_revision_differs_from_target'
+            omission = dict(snapshot=snapshot, reason=reason)
             if omission not in self.omissions:
                 self.omissions.append(omission)
             return

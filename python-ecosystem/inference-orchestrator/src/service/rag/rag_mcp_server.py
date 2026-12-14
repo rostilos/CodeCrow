@@ -12,6 +12,7 @@ from pydantic import BeforeValidator, Field, ValidationInfo
 
 from service.rag.rag_client import RagClient
 from service.rag.bindings import normalize_detail_level
+from service.review.snapshot_identity import target_graph_revision
 
 GraphDetailLevel = Annotated[
     Literal["minimal", "standard"], BeforeValidator(normalize_detail_level)
@@ -307,6 +308,8 @@ async def get_structural_relations(
     paths: list[str],
     maxRelations: Annotated[int, Field(ge=1, le=500)] = 80,
 ) -> dict[str, Any]:
+    if not target_graph_revision(_context("REVISION"), _context("BASE_GENERATION_REVISION")):
+        return {"status": "unavailable", "message": "No matching target-head graph generation"}
     client = RagClient()
     try:
         return _json_safe(await client.get_structural_relations(

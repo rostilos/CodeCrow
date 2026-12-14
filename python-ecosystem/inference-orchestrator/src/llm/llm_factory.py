@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # Requested sampling temperature where the adapter supports it.
 DEFAULT_TEMPERATURE = float(os.environ.get("LLM_TEMPERATURE", "0.0"))
+DEFAULT_OPENAI_MAX_OUTPUT_TOKENS = 128_000
 DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 40_000
 DEFAULT_LLM_PROVIDER_TIMEOUT_SECONDS = 120.0
 
@@ -235,6 +236,16 @@ class ChatNativeOpenAI(ChatOpenAI):
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         profile = self.profile or {}
+        # A 131,072-token review budget exceeds OpenAI's decimal 128K limit.
+        limit = profile.get("max_output_tokens")
+        if type(limit) is not int or limit <= 0:
+            limit = DEFAULT_OPENAI_MAX_OUTPUT_TOKENS
+        for key in ("max_completion_tokens", "max_output_tokens"):
+            requested = payload.get(key)
+            if isinstance(requested, int) and requested > limit:
+                logger.debug("Limiting OpenAI %s for model=%s from %d to %d", key, self.model_name, requested, limit)
+                payload[key] = limit
+
         extra = payload.get("extra_body") or {}
         reasoning = extra.get("reasoning", payload.get("reasoning")) or {}
         effort = (

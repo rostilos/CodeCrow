@@ -130,9 +130,7 @@ from service.review.plugin_context import (
 )
 from service.review.candidate_ledger import CandidateEvidenceLedger
 from service.review.prompt_diagnostics import record_prompt_diagnostic
-from service.review.snapshot_identity import (
-    resolve_exact_structural_base_revision,
-)
+from service.review.snapshot_identity import exact_base_graph_binding
 from llm.reasoning_policy import (
     ReasoningEffort, review_output_token_limit, output_token_request_kwargs,
     analytical_effort, reasoning_request_kwargs, stage_one_direct_effort,
@@ -1459,23 +1457,11 @@ async def create_smart_batches_wrapper(
         branches.append(rag_branch)
     if base_branch and base_branch not in branches:
         branches.append(base_branch)
-    structural_binding = {
-        "repository_revision": resolve_exact_structural_base_revision(request),
-        "repository_generation_manifest_sha256": getattr(
-            request,
-            "ragBaseGenerationManifestSha256",
-            None,
-        ),
-        "collection_target": getattr(request, "ragCollectionTarget", None),
-    }
-    exact_structural_binding = all(
-        isinstance(value, str) and bool(value.strip())
-        for value in structural_binding.values()
-    )
+    structural_binding = exact_base_graph_binding(request)
     structural_tools_enabled = bool(getattr(request, "useMcpTools", False))
     batching_rag_client = (
         rag_client
-        if branches and exact_structural_binding and structural_tools_enabled
+        if branches and structural_binding and structural_tools_enabled
         else None
     )
     if not branches:
@@ -1486,7 +1472,7 @@ async def create_smart_batches_wrapper(
     elif (
         structural_tools_enabled
         and rag_client is not None
-        and not exact_structural_binding
+        and not structural_binding
     ):
         logger.info(
             "Stage 1 structural smart-batching is unavailable because the "
@@ -1558,9 +1544,7 @@ async def create_smart_batches_wrapper(
             max_allowed_tokens=graph_content_limit,
             processed_diff=processed_diff,
             token_cost_by_path=token_cost_by_path,
-            structural_binding=(
-                structural_binding if exact_structural_binding else None
-            ),
+            structural_binding=structural_binding,
         )
         total_files = sum(len(b) for b in batches)
         related_files = sum(1 for b in batches for f in b if f.get('has_relationships'))

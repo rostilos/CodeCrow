@@ -155,3 +155,24 @@ def resolve_exact_structural_base_revision(
         return None
 
     return target_head_revision
+
+
+def target_graph_revision(target: Optional[str], seed: Optional[str]) -> Optional[str]:
+    """An older index can seed the proposed tree but cannot describe the target head."""
+    if seed and seed != target:
+        return None
+    return target
+
+
+def exact_base_graph_binding(request: ReviewRequestDto) -> Optional[dict[str, str]]:
+    """Keep the pinned target and its index receipt together for base-only reads."""
+    revision = target_graph_revision(
+        resolve_exact_structural_base_revision(request),
+        getattr(request, "ragBaseGenerationRevision", None),
+    )
+    binding = {
+        "repository_revision": revision,
+        "repository_generation_manifest_sha256": getattr(request, "ragBaseGenerationManifestSha256", None),
+        "collection_target": getattr(request, "ragCollectionTarget", None),
+    }
+    return binding if all(isinstance(value, str) and value.strip() for value in binding.values()) else None

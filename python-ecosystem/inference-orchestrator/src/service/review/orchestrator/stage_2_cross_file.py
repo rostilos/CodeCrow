@@ -242,7 +242,7 @@ async def execute_stage_2_cross_file(
             if result is None:
                 logger.info(
                     "Stage 2 structured response was unusable for semantic shard "
-                    "%d/%d; retrying once as a reasoning-free direct output "
+                    "%d/%d; retrying once as a direct output "
                     "request",
                     index,
                     len(prompts),
@@ -408,7 +408,7 @@ async def _invoke_stage_2_llm(
             max_provider_repairs=0,
         )
     except Exception as e:
-        logger.debug("Stage 2 cross-file analysis failed (%s): %s", label, e)
+        logger.debug("Stage 2 cross-file analysis failed (%s): error_type=%s", label, type(e).__name__)
         raise_if_outcome_unknown(e)
         return None
 
