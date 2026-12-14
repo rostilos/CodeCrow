@@ -18,7 +18,7 @@ from llm.provider_guard import (
 logger = logging.getLogger(__name__)
 
 
-# Default temperature from env or 0.0 for deterministic results
+# Requested sampling temperature where the adapter supports it.
 DEFAULT_TEMPERATURE = float(os.environ.get("LLM_TEMPERATURE", "0.0"))
 DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 40_000
 DEFAULT_LLM_PROVIDER_TIMEOUT_SECONDS = 120.0
@@ -112,23 +112,6 @@ OUTPUT_TOKEN_LIMIT_KEYS = {
     "responsetokenlimit",
 }
 
-# Gemini thinking/reasoning models that DON'T work with tool calls
-# These are experimental thinking models that have known issues with MCP tools.
-# Standard Gemini 2.x and 3.x models work fine with thinking_level/thinking_budget settings.
-UNSUPPORTED_GEMINI_THINKING_MODELS = {
-    # Experimental thinking models - have known issues
-    "google/gemini-2.0-flash-thinking-exp",
-    "google/gemini-2.0-flash-thinking-exp:free",
-    "gemini-2.0-flash-thinking-exp",
-}
-
-# Mapping from unsupported thinking models to recommended alternatives
-GEMINI_MODEL_ALTERNATIVES = {
-    "google/gemini-2.0-flash-thinking-exp": "google/gemini-2.0-flash",
-    "google/gemini-2.0-flash-thinking-exp:free": "google/gemini-2.0-flash",
-    "gemini-2.0-flash-thinking-exp": "gemini-2.0-flash",
-}
-
 # Supported AI providers with their identifiers
 SUPPORTED_PROVIDERS = {
     "openrouter": ["openrouter", "open-router"],
@@ -148,11 +131,6 @@ SUPPORTED_PROVIDERS = {
 }
 
 GOOGLE_VERTEX_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
-
-
-class UnsupportedModelError(Exception):
-    """Raised when an unsupported model is requested."""
-    pass
 
 
 class UnsupportedProviderError(Exception):
@@ -244,6 +222,36 @@ class ChatOpenRouter(ChatOpenAI):
         return _normalize_openrouter_chat_payload(payload)
 
 
+def _omit_temperature(payload: dict[str, Any]) -> None:
+    payload.pop("temperature", None)
+    extra = payload.get("extra_body")
+    if isinstance(extra, dict) and "temperature" in extra:
+        payload["extra_body"] = {key: value for key, value in extra.items() if key != "temperature"}
+
+
+class ChatNativeOpenAI(ChatOpenAI):
+    """Apply the local capability profile after LangChain selects the API and merges settings."""
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        profile = self.profile or {}
+        extra = payload.get("extra_body") or {}
+        reasoning = extra.get("reasoning", payload.get("reasoning")) or {}
+        effort = (
+            reasoning.get("effort")
+            or extra.get("reasoning_effort")
+            or payload.get("reasoning_effort")
+            or profile.get("reasoning_effort_default")
+        )
+        # Some profiles support sampling only with reasoning explicitly disabled.
+        if profile.get("temperature") is not True or (
+            profile.get("reasoning_output") is not False and effort != "none"
+        ):
+            logger.debug("Omitting OpenAI temperature for model=%s effort=%s", self.model_name, effort)
+            _omit_temperature(payload)
+        return payload
+
+
 class ChatRunware(ChatOpenAI):
     """Preserve reasoning returned by Chat Completions for later tool turns."""
 
@@ -279,11 +287,7 @@ class ChatRunware(ChatOpenAI):
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        # Some Runware model routes reject temperature even when it is zero.
-        payload.pop("temperature", None)
-        extra_body = payload.get("extra_body")
-        if isinstance(extra_body, dict) and "temperature" in extra_body:
-            payload["extra_body"] = {key: value for key, value in extra_body.items() if key != "temperature"}
+        _omit_temperature(payload)
         if payload.get("tools") and "messages" in payload:
             for entry, message in zip(payload["messages"], self._convert_input(input_).to_messages()):
                 if entry["role"] == "assistant" and "reasoning_content" in message.additional_kwargs:
@@ -798,17 +802,7 @@ class ChatCloudflareOpenAI(ChatOpenAI):
 
 
 class LLMFactory:
-    """
-    Factory for creating LLM instances for different AI providers.
-    
-    Supported providers:
-    - OPENROUTER: Access to multiple models via OpenRouter API (recommended)
-    - OPENAI: Direct OpenAI API access (gpt-4o, gpt-4-turbo, etc.)
-    - ANTHROPIC: Direct Anthropic API access (claude-3-opus, claude-3-sonnet, etc.)
-    - GOOGLE: Direct Google AI API access (gemini-pro, gemini-1.5-pro, etc.)
-    - GOOGLE_VERTEX: Google Vertex AI Gemini access via service account JSON, ADC, or Vertex API key
-    - OPENAI_COMPATIBLE: Any OpenAI-API-compatible endpoint (vLLM, Ollama, Cloudflare Workers AI, etc.)
-    """
+    """Build the selected provider adapter without a network capability probe."""
 
     @staticmethod
     def get_supported_providers() -> list[str]:
@@ -823,21 +817,6 @@ class LLMFactory:
             if provider_lower in aliases:
                 return standard
         return provider_lower
-
-    @staticmethod
-    def _check_unsupported_gemini_model(ai_model: str) -> None:
-        """Check if model is an unsupported Gemini thinking model."""
-        model_lower = ai_model.lower()
-        for unsupported in UNSUPPORTED_GEMINI_THINKING_MODELS:
-            if model_lower == unsupported.lower() or model_lower.startswith(unsupported.lower()):
-                alternative = GEMINI_MODEL_ALTERNATIVES.get(unsupported, "gemini-2.0-flash")
-                error_msg = (
-                    f"Model '{ai_model}' is a Gemini thinking model that requires thought_signature "
-                    f"preservation for tool calls. This is not supported by the current LangChain integration. "
-                    f"Please use a non-thinking variant instead, such as '{alternative}'."
-                )
-                logger.error(error_msg)
-                raise UnsupportedModelError(error_msg)
 
     @staticmethod
     def create_llm(
@@ -856,9 +835,8 @@ class LLMFactory:
             ai_model: Model name/identifier
             ai_provider: Provider key (OPENROUTER, OPENAI, ANTHROPIC, GOOGLE, GOOGLE_VERTEX, OPENAI_COMPATIBLE)
             ai_api_key: API key for the provider
-            temperature: Explicit sampling temperature. Otherwise LLM_TEMPERATURE
-                         takes precedence over the model default (1.0 for DeepSeek
-                         V4.1 Flash, 0.0 for other models).
+            temperature: Explicit sampling temperature where supported.
+                         Defaults to LLM_TEMPERATURE or 0.0.
             ai_base_url: Base URL for OPENAI_COMPATIBLE provider, or Vertex project/location metadata
             max_tokens: Maximum output tokens. If None, uses the provider default.
             ai_custom_parameters: Optional provider-specific request parameters for
@@ -868,7 +846,6 @@ class LLMFactory:
                                   to the OpenAI-compatible client constructor.
                         
         Raises:
-            UnsupportedModelError: If the model is unsupported (e.g., Gemini thinking models)
             UnsupportedProviderError: If the provider is not supported
             
         Returns:
@@ -881,23 +858,12 @@ class LLMFactory:
                 f"context: {blocked_reason}"
             )
 
-        if temperature is None:
-            # Use V4.1 Flash's recommended sampling; explicit settings still win.
-            model_id = ai_model.casefold().lstrip("~").split("/")[-1]
-            temperature = (
-                1.0 if model_id.startswith("deepseek-v4.1-flash")
-                and "LLM_TEMPERATURE" not in os.environ else DEFAULT_TEMPERATURE
-            )
-        
-        # Normalize provider
         provider = LLMFactory._normalize_provider(ai_provider)
-        
-        # CRITICAL: Log the model being used for debugging
-        logger.info(f"Creating LLM instance: provider={provider}, model={ai_model}, temperature={temperature}")
-        
-        # Check for unsupported Gemini thinking models (applies to all providers)
-        LLMFactory._check_unsupported_gemini_model(ai_model)
-        
+        if temperature is None:
+            temperature = DEFAULT_TEMPERATURE
+        logger.info("Creating LLM instance: provider=%s, model=%s, requested_temperature=%s",
+                    provider, ai_model, temperature)
+
         # OpenRouter provider - access multiple models via single API
         if provider == "openrouter":
             extra_headers = {
@@ -929,7 +895,7 @@ class LLMFactory:
             )
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
-            return ChatOpenAI(**kwargs)
+            return ChatNativeOpenAI(**kwargs)
         
         # Direct Anthropic provider
         if provider == "anthropic":
@@ -946,54 +912,27 @@ class LLMFactory:
             )
             return ChatAnthropic(**kwargs)
         
-        # Google AI provider (Gemini models)
-        # langchain-google-genai >= 4.0.0 automatically handles thought signatures
         if provider == "google":
-            model_lower = ai_model.lower()
-            is_gemini_3 = "gemini-3" in model_lower or "gemini3" in model_lower
-            
-            # Read thinking level from env or default per model family
-            thinking_level = os.environ.get("GEMINI_THINKING_LEVEL", None)
-            
-            if is_gemini_3:
-                # Gemini 3 models use thinking_level parameter:
-                #   "minimal" - nearly off, minimises latency (Flash only)
-                #   "low"     - low latency (Flash + Pro minimum)
-                #   "medium"  - balanced reasoning
-                #   "high"    - deep reasoning (default if unset!)
-                #
-                # Temperature: Use the explicitly provided value (0.0-0.1 recommended
-                # for code review).  Earlier versions omitted temperature, letting the
-                # SDK default to 1.0 which produced inconsistent results.
-                effective_thinking = thinking_level or "low"
-                kwargs = dict(
-                    google_api_key=ai_api_key,
-                    model=ai_model,
-                    temperature=temperature,
-                    thinking_level=effective_thinking,
-                    **_provider_transport_settings(),
-                )
-                if max_tokens:
-                    # ChatGoogleGenerativeAI accepts ``max_tokens`` as the
-                    # constructor alias for its canonical
-                    # ``max_output_tokens`` field.
-                    kwargs["max_tokens"] = max_tokens
-                return ChatGoogleGenerativeAI(**kwargs)
-            else:
-                # Gemini 2.x models use thinking_budget parameter:
-                #   0  = disable thinking (2.5 Flash) or use model minimum (2.5 Pro min=128)
-                #   -1 = dynamic thinking (model decides)
-                kwargs = dict(
-                    google_api_key=ai_api_key,
-                    model=ai_model,
-                    temperature=temperature,
-                    thinking_budget=0,
-                    **_provider_transport_settings(),
-                )
-                if max_tokens:
-                    kwargs["max_tokens"] = max_tokens
-                return ChatGoogleGenerativeAI(**kwargs)
-        
+            kwargs = dict(
+                google_api_key=ai_api_key,
+                model=ai_model,
+                temperature=temperature,
+                **_provider_transport_settings(),
+            )
+            if max_tokens:
+                kwargs["max_tokens"] = max_tokens
+            model = ChatGoogleGenerativeAI(**kwargs)
+            profile = model.profile or {}
+            if profile.get("temperature") is False:
+                model.temperature = None
+            levels = profile.get("reasoning_effort_levels") or ()
+            level = os.environ.get("GEMINI_THINKING_LEVEL") or "low"
+            if level in levels:
+                model.reasoning_effort = level
+            elif os.environ.get("GEMINI_THINKING_LEVEL"):
+                logger.warning("Thinking level %s unavailable for %s, using provider default", level, ai_model)
+            return model
+
         # Google Vertex AI provider (Gemini models through Google Cloud)
         if provider == "google_vertex":
             project, location = _parse_google_vertex_config(ai_base_url)

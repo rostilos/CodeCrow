@@ -2,7 +2,7 @@
 Tests for LLMFactory and QaDocumentationService.
 
 Covers: LLMFactory._normalize_provider, get_supported_providers,
-        _check_unsupported_gemini_model, create_llm (all providers),
+        create_llm (all providers),
         QaDocumentationService._create_llm and QA orchestration wiring
 """
 import asyncio
@@ -14,11 +14,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 from llm.llm_factory import (
     LLMFactory,
-    UnsupportedModelError,
     UnsupportedProviderError,
     SUPPORTED_PROVIDERS,
-    UNSUPPORTED_GEMINI_THINKING_MODELS,
-    GEMINI_MODEL_ALTERNATIVES,
     DEFAULT_TEMPERATURE,
     forbid_llm_provider_construction,
     _coerce_openai_compatible_text_content,
@@ -37,7 +34,7 @@ from service.qa_documentation.qa_doc_service import QaDocumentationService
 # ── LLMFactory._normalize_provider ──────────────────────────────
 
 @pytest.mark.parametrize("provider,model,constructor,base_url", [
-    ("openai", "gpt-4o", "ChatOpenAI", None),
+    ("openai", "gpt-4o", "ChatNativeOpenAI", None),
     ("openrouter", "openai/gpt-4o", "ChatOpenRouter", None),
     ("anthropic", "claude-3-sonnet", "ChatAnthropic", None),
     ("google", "gemini-2.0-flash", "ChatGoogleGenerativeAI", None),
@@ -99,27 +96,6 @@ class TestGetSupportedProviders:
         assert "OPENAI_COMPATIBLE" in providers
 
 
-# ── LLMFactory._check_unsupported_gemini_model ──────────────────
-
-class TestCheckUnsupportedGeminiModel:
-    def test_supported_model_passes(self):
-        LLMFactory._check_unsupported_gemini_model("gemini-2.0-flash")  # No exception
-
-    def test_unsupported_thinking_model_raises(self):
-        with pytest.raises(UnsupportedModelError, match="thinking model"):
-            LLMFactory._check_unsupported_gemini_model("google/gemini-2.0-flash-thinking-exp")
-
-    def test_unsupported_thinking_free_raises(self):
-        with pytest.raises(UnsupportedModelError):
-            LLMFactory._check_unsupported_gemini_model("google/gemini-2.0-flash-thinking-exp:free")
-
-    def test_gpt4_passes(self):
-        LLMFactory._check_unsupported_gemini_model("gpt-4o")  # No exception
-
-    def test_claude_passes(self):
-        LLMFactory._check_unsupported_gemini_model("claude-3-opus")  # No exception
-
-
 # ── LLMFactory.create_llm ───────────────────────────────────────
 
 class TestCreateLlm:
@@ -138,7 +114,7 @@ class TestCreateLlm:
                     ai_api_key="test-key",
                 )
 
-        with patch("llm.llm_factory.ChatOpenAI") as constructor:
+        with patch("llm.llm_factory.ChatNativeOpenAI") as constructor:
             LLMFactory.create_llm(
                 ai_model="gpt-4o",
                 ai_provider="openai",
@@ -166,7 +142,7 @@ class TestCreateLlm:
         async def normal() -> None:
             await guarded_task_entered.wait()
             try:
-                with patch("llm.llm_factory.ChatOpenAI") as constructor:
+                with patch("llm.llm_factory.ChatNativeOpenAI") as constructor:
                     LLMFactory.create_llm(
                         ai_model="gpt-4o",
                         ai_provider="openai",
@@ -239,27 +215,21 @@ class TestCreateLlm:
         assert constructor.call_args.kwargs["max_tokens"] == 18_000
         assert "model_kwargs" not in constructor.call_args.kwargs
 
-    def test_google_gemini_2x(self):
-        ChatGoogleGenerativeAI.reset_mock()
-        llm = LLMFactory.create_llm(
-            ai_model="gemini-2.0-flash",
-            ai_provider="google",
-            ai_api_key="test-key",
-            max_tokens=16_384,
-        )
-        assert llm is not None
-        assert ChatGoogleGenerativeAI.call_args.kwargs["max_tokens"] == 16_384
-
-    def test_google_gemini_3x(self):
-        ChatGoogleGenerativeAI.reset_mock()
-        llm = LLMFactory.create_llm(
-            ai_model="gemini-3.0-flash",
-            ai_provider="google",
-            ai_api_key="test-key",
-            max_tokens=16_384,
-        )
-        assert llm is not None
-        assert ChatGoogleGenerativeAI.call_args.kwargs["max_tokens"] == 16_384
+    @pytest.mark.parametrize("profile,configured,effort,budget,temperature", [
+        ({}, None, None, None, 0.2),
+        ({"reasoning_output": True}, None, None, None, 0.2),
+        ({"reasoning_effort_levels": ["low", "high"]}, None, "low", None, 0.2),
+        ({"reasoning_effort_levels": ["low", "high"], "temperature": False}, "high", "high", None, None),
+        ({"reasoning_effort_levels": ["medium"]}, "low", None, None, 0.2),
+    ])
+    def test_google_profile(self, monkeypatch, profile, configured, effort, budget, temperature):
+        from types import SimpleNamespace
+        monkeypatch.setenv("GEMINI_THINKING_LEVEL", configured or "")
+        model = SimpleNamespace(profile=profile, reasoning_effort=None, thinking_budget=None, temperature=0.2)
+        with patch("llm.llm_factory.ChatGoogleGenerativeAI", return_value=model) as create:
+            result = LLMFactory.create_llm("new-model", "GOOGLE", "test", temperature=0.2, max_tokens=512)
+        assert create.call_args.kwargs["max_tokens"] == 512
+        assert (result.reasoning_effort, result.thinking_budget, result.temperature) == (effort, budget, temperature)
 
     def test_google_vertex_service_account_json(self):
         llm = LLMFactory.create_llm(
@@ -338,13 +308,12 @@ class TestCreateLlm:
                 ai_api_key="key",
             )
 
-    def test_unsupported_gemini_thinking_raises(self):
-        with pytest.raises(UnsupportedModelError):
-            LLMFactory.create_llm(
-                ai_model="google/gemini-2.0-flash-thinking-exp",
-                ai_provider="openrouter",
-                ai_api_key="key",
-            )
+    def test_router_uses_the_selected_model_without_a_local_blocklist(self):
+        name = "google/gemini-2.0-flash-thinking-exp:free"
+        with patch("llm.llm_factory.ChatOpenRouter") as create:
+            LLMFactory.create_llm(name, "OPENROUTER", "test")
+        assert create.call_args.kwargs["model_name"] == name
+        assert create.call_args.kwargs["max_retries"] == 0
 
     def test_custom_temperature(self):
         llm = LLMFactory.create_llm(
@@ -353,11 +322,11 @@ class TestCreateLlm:
             ai_api_key="key",
             temperature=0.5,
         )
-        assert llm is not None
+        assert llm.temperature == 0.5
 
     @pytest.mark.parametrize("model,explicit,expected", [
-        ("deepseek/deepseek-v4.1-flash-1017", None, 1.0),
-        ("deepseek/deepseek-v4.1-flash-20261017:nitro", None, 1.0),
+        ("deepseek/deepseek-v4.1-flash-1017", None, DEFAULT_TEMPERATURE),
+        ("deepseek/deepseek-v4.1-flash-20261017:nitro", None, DEFAULT_TEMPERATURE),
         ("deepseek/deepseek-v4.1-flash-1017", 0.0, 0.0),
         ("another-model", None, DEFAULT_TEMPERATURE),
     ])
@@ -367,11 +336,10 @@ class TestCreateLlm:
             LLMFactory.create_llm(model, "OPENROUTER", "test", temperature=explicit)
         assert constructor.call_args.kwargs["temperature"] == expected
 
-    def test_configured_temperature_overrides_model_recommendation(self, monkeypatch):
-        monkeypatch.setenv("LLM_TEMPERATURE", "0.0")
-        with patch("llm.llm_factory.ChatOpenRouter") as constructor:
-            LLMFactory.create_llm("deepseek/deepseek-v4.1-flash-1017", "OPENROUTER", "test")
-        assert constructor.call_args.kwargs["temperature"] == DEFAULT_TEMPERATURE
+    def test_explicit_zero_overrides_configured_temperature(self):
+        with patch("llm.llm_factory.DEFAULT_TEMPERATURE", 0.6), patch("llm.llm_factory.ChatOpenRouter") as constructor:
+            LLMFactory.create_llm("any-model", "OPENROUTER", "test", temperature=0)
+        assert constructor.call_args.kwargs["temperature"] == 0
 
 # ── OPENAI_COMPATIBLE URL and payload helpers ───────────────────
 
@@ -577,15 +545,6 @@ class TestGoogleVertexHelpers:
 # ── Constants ────────────────────────────────────────────────────
 
 class TestConstants:
-    def test_unsupported_models_set(self):
-        assert isinstance(UNSUPPORTED_GEMINI_THINKING_MODELS, set)
-        assert len(UNSUPPORTED_GEMINI_THINKING_MODELS) > 0
-
-    def test_alternatives_dict(self):
-        assert isinstance(GEMINI_MODEL_ALTERNATIVES, dict)
-        for key in GEMINI_MODEL_ALTERNATIVES:
-            assert key in UNSUPPORTED_GEMINI_THINKING_MODELS
-
     def test_supported_providers_dict(self):
         assert isinstance(SUPPORTED_PROVIDERS, dict)
         assert "openrouter" in SUPPORTED_PROVIDERS
@@ -624,7 +583,7 @@ class TestQaDocumentationService:
     def test_create_llm(self):
         svc = QaDocumentationService()
         llm = svc._create_llm()
-        assert llm is not None
+        assert llm.temperature == 0.3
 
     @patch.dict("os.environ", {
         "QA_DOC_AI_PROVIDER": "openai",

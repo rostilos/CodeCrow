@@ -151,7 +151,8 @@ _ensure_mock("langchain.agents.structured_output", {
 # ---------------------------------------------------------------------------
 # langchain_openai / langchain_anthropic / langchain_google_genai
 # ---------------------------------------------------------------------------
-_ensure_mock("langchain_openai", {"ChatOpenAI": MagicMock()})
+# Adapters subclass ChatOpenAI and must be constructible more than once.
+_ensure_mock("langchain_openai", {"ChatOpenAI": SimpleNamespace})
 _ensure_mock("langchain_anthropic", {"ChatAnthropic": MagicMock()})
 _ensure_mock("langchain_google_genai", {"ChatGoogleGenerativeAI": MagicMock()})
 

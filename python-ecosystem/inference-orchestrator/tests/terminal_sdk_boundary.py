@@ -192,6 +192,71 @@ async def exercise_compatible_recovery():
             assert len(requests) == 12
             assert model.reasoning_effort == 'high' and model.extra_body['reasoning']['effort'] == 'high'
 
+async def exercise_native_openai_review():
+    from llm.llm_factory import _provider_transport_settings
+    from service.review.orchestrator.stage_1_file_review import _invoke_stage_1_batch_llm
+    from service.review.orchestrator.stage_2_cross_file import _invoke_stage_2_llm
+    from openai import APITimeoutError
+
+    requests = []
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        if 'temperature' in body:
+            return httpx.Response(400, json={'error': {'message': 'Unsupported parameter: temperature'}})
+        if request.url.path == '/v1/responses':
+            return httpx.Response(200, json={
+                'id': 'resp_test', 'object': 'response', 'created_at': 0, 'model': body['model'],
+                'status': 'completed', 'output': [{'type': 'message', 'id': 'msg_test', 'role': 'assistant',
+                    'status': 'completed', 'content': [{'type': 'output_text', 'text': 'ok', 'annotations': []}]}]})
+        if len(requests) > 5:
+            raise httpx.ReadTimeout('Lost result', request=request)
+        return httpx.Response(200, json={'id': 'review', 'object': 'chat.completion', 'model': body['model'],
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': json.dumps(answer)}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        settings = {**_provider_transport_settings(), 'http_async_client': http}
+        with patch('llm.llm_factory._provider_transport_settings', return_value=settings):
+            native = LLMFactory.create_llm('unlisted-model', 'OPENAI', 'offline-key', temperature=0.3)
+            assert 'temperature' not in native._get_request_payload('review')
+            native.profile = {'temperature': True, 'reasoning_output': False}
+            assert native._get_request_payload('review')['temperature'] == 0.3
+            native.profile = {'temperature': True, 'reasoning_output': True, 'reasoning_effort_default': 'medium'}
+            assert 'temperature' not in native._get_request_payload('review')
+            assert native._get_request_payload('review', reasoning_effort='none')['temperature'] == 0.3
+            assert native._get_request_payload('review', reasoning={'effort': 'none'})['temperature'] == 0.3
+            extra = {'reasoning': {'effort': 'high'}, 'temperature': 0.6, 'store': False}
+            payload = native._get_request_payload('review', reasoning_effort='none', extra_body=extra)
+            assert 'temperature' not in payload and 'temperature' not in payload['extra_body']
+            assert payload['extra_body']['store'] is False and extra['temperature'] == 0.6
+            native.profile = {'temperature': False}
+            assert 'temperature' not in native._get_request_payload('review', reasoning_effort='none')
+            for name, provider in [('gpt-4o', 'OPENAI'), ('openai/o3', 'OPENROUTER')]:
+                sampling = LLMFactory.create_llm(name, provider, 'offline-key', temperature=0.3)
+                assert sampling._get_request_payload('review')['temperature'] == 0.3
+            model = LLMFactory.create_llm('gpt-6.3-astra', 'OPENAI', 'offline-key', temperature=0.6, max_tokens=512)
+        assert model.max_retries == 0
+        await model.bind_tools([getReviewFileContent]).ainvoke('Review a.py')
+        answer = {'reviews': [{'file': 'a.py', 'analysis_summary': 'checked', 'issues': [], 'confidence': 'HIGH'}]}
+        for raw in (False, True):
+            assert await _invoke_stage_1_batch_llm(model, 'Review a.py', ['a.py'], force_unstructured=raw) == []
+        answer = {'pr_risk_level': 'LOW', 'cross_file_issues': [], 'pr_recommendation': 'PASS', 'confidence': 'HIGH'}
+        for raw in (False, True):
+            result = await _invoke_stage_2_llm(model, 'Review a.py', 'offline', force_unstructured=raw)
+            assert result is not None and result.cross_file_issues == []
+        try:
+            await model.ainvoke('Lost result', temperature=0, extra_body={'temperature': 1})
+        except APITimeoutError:
+            pass
+        else:
+            raise AssertionError('Lost result must surface failure')
+    assert [path for path, _ in requests] == ['/v1/responses'] + ['/v1/chat/completions'] * 5
+    assert requests[0][1]['tools'] and requests[0][1]['max_output_tokens'] == 512
+    assert ['response_format' in body for _, body in requests[1:5]] == [True, False, True, False]
+    assert all('temperature' not in body for _, body in requests)
+    assert all(body['max_completion_tokens'] == 512 for _, body in requests[1:])
+
+
 async def exercise_lost_provider_response():
     from openai import APITimeoutError
     for base_url in ('https://openrouter.ai/api/v1', 'https://api.openai.com/v1', 'https://api.runware.ai/v1'):
@@ -317,6 +382,7 @@ async def exercise_runware_responses():
 
 
 async def main():
+    await exercise_native_openai_review()
     await exercise_native_openrouter_routing()
     await exercise_lost_provider_response()
     await exercise_openrouter_exploration()
