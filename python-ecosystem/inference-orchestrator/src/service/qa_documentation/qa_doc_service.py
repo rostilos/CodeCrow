@@ -17,7 +17,9 @@ from typing import Dict, Any, Optional, List
 from dotenv import load_dotenv
 
 from llm.llm_factory import LLMFactory
+from llm.reasoning_policy import bounded_output_token_limit, output_token_request_kwargs
 from model.enrichment import PrEnrichmentDataDto
+from service.qa_documentation.base_orchestrator import BaseOrchestrator
 from service.qa_documentation.qa_doc_orchestrator import QaDocOrchestrator
 
 logger = logging.getLogger(__name__)
@@ -84,12 +86,13 @@ class QaDocumentationService:
         pr_change_summary = compatible_change_summary(
             pr_change_summary, project_id, pr_number, (repository_context or {}).get("source_revision"),
         )
+        context_tokens = pr_metadata.get("maxAllowedTokens", pr_metadata.get("max_allowed_tokens"))
         llm = self._create_llm(
             ai_provider=ai_provider,
             ai_model=ai_model,
             ai_api_key=ai_api_key,
             ai_base_url=ai_base_url,
-            max_tokens=16_384,
+            max_tokens=BaseOrchestrator.request_output_token_limit(context_tokens),
         )
 
         from llm.execution_authorization import authorize_model
@@ -152,7 +155,7 @@ class QaDocumentationService:
         provider = ai_provider or self._ai_provider
         model = ai_model or self._ai_model
         api_key = ai_api_key or self._ai_api_key
-        return LLMFactory.create_llm(
+        llm = LLMFactory.create_llm(
             ai_model=model,
             ai_provider=provider,
             ai_api_key=api_key,
@@ -160,3 +163,10 @@ class QaDocumentationService:
             ai_base_url=ai_base_url,
             max_tokens=max_tokens,
         )
+        profile = getattr(llm, "profile", None)
+        model_limit = profile.get("max_output_tokens") if isinstance(profile, dict) else None
+        if max_tokens and type(model_limit) is int and 0 < model_limit < max_tokens:
+            output_limit = bounded_output_token_limit(llm, model_limit)
+            for field, value in output_token_request_kwargs(llm, output_limit).items():
+                setattr(llm, field, value)
+        return llm

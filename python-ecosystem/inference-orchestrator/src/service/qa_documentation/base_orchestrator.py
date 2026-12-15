@@ -18,6 +18,7 @@ from abc import ABC
 from dataclasses import dataclass, replace
 from typing import Dict, Any, List, Optional, Callable, Set, Sequence
 
+from llm.reasoning_policy import bounded_output_token_limit
 from model.enrichment import PrEnrichmentDataDto
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,9 @@ QA_INPUT_TOKEN_TARGET = max(
     _env_int("REVIEW_STAGE1_BATCH_TOKEN_BUDGET", 60_000),
 )
 QA_INPUT_ESTIMATOR_SAFETY_TOKENS = 512
-QA_OUTPUT_CONTEXT_RESERVE_TOKENS = 20_000
+QA_MAX_OUTPUT_TOKENS = 65_536
+QA_MIN_OUTPUT_CONTEXT_RESERVE_TOKENS = 20_000
+QA_DEFAULT_CONTEXT_TOKENS = 200_000
 
 
 class QaPromptPackingError(RuntimeError):
@@ -156,33 +159,38 @@ class BaseOrchestrator(ABC):
     # ── Request-aware semantic prompt packing ────────────────────────
 
     @staticmethod
-    def request_input_token_target(max_allowed_tokens: Any = None, *, persisted_context: bool = False) -> int:
-        """Return an input target with room left for provider-native output."""
+    def _request_context_tokens(max_allowed_tokens: Any) -> int:
         if isinstance(max_allowed_tokens, bool):
             max_allowed_tokens = None
         try:
-            model_context_tokens = (
-                int(max_allowed_tokens)
-                if max_allowed_tokens is not None
-                else None
-            )
-        except (TypeError, ValueError):
-            model_context_tokens = None
-        if model_context_tokens is None or model_context_tokens <= 0:
-            if not persisted_context:
-                return QA_INPUT_TOKEN_TARGET
-            model_context_tokens = 200_000
-        if model_context_tokens > QA_OUTPUT_CONTEXT_RESERVE_TOKENS:
-            model_safe_target = (
-                model_context_tokens - QA_OUTPUT_CONTEXT_RESERVE_TOKENS
-            )
-        else:
-            model_safe_target = max(1, model_context_tokens // 2)
+            capacity = int(max_allowed_tokens)
+        except (OverflowError, TypeError, ValueError):
+            return QA_DEFAULT_CONTEXT_TOKENS
+        return capacity if capacity > 0 else QA_DEFAULT_CONTEXT_TOKENS
+
+    @classmethod
+    def request_output_token_limit(cls, max_allowed_tokens: Any = None) -> int:
+        capacity = cls._request_context_tokens(max_allowed_tokens)
+        input_headroom = min(capacity // 2, QA_MIN_OUTPUT_CONTEXT_RESERVE_TOKENS)
+        return min(QA_MAX_OUTPUT_TOKENS, capacity - input_headroom)
+
+    @classmethod
+    def request_input_token_target(cls, max_allowed_tokens: Any = None, *,
+                                   persisted_context: bool = False,
+                                   output_token_limit: Optional[int] = None) -> int:
+        """Leave room for the configured output while preserving existing small-model headroom."""
+        capacity = cls._request_context_tokens(max_allowed_tokens)
+        default_reserve = (QA_MIN_OUTPUT_CONTEXT_RESERVE_TOKENS
+                           if capacity > QA_MIN_OUTPUT_CONTEXT_RESERVE_TOKENS else capacity // 2)
+        output_tokens = output_token_limit or cls.request_output_token_limit(capacity)
+        model_safe_target = max(1, capacity - max(default_reserve, output_tokens))
         return model_safe_target if persisted_context else min(QA_INPUT_TOKEN_TARGET, model_safe_target)
 
     def set_request_input_token_target(self, max_allowed_tokens: Any = None, *, persisted_context: bool = False) -> int:
+        output_limit = bounded_output_token_limit(self.llm, self.request_output_token_limit(max_allowed_tokens))
         self.qa_input_token_target = self.request_input_token_target(
             max_allowed_tokens, persisted_context=persisted_context,
+            output_token_limit=output_limit,
         )
         return self.qa_input_token_target
 

@@ -62,9 +62,20 @@ def _all_prompt_text(llm):
 
 
 class TestQaSemanticPackingPrimitives:
-    @pytest.mark.parametrize("capacity, expected", [(200_000, 180_000), (50_000, 30_000), (12_000, 6_000), (None, 180_000)])
-    def test_persisted_context_reserves_output_within_model_capacity(self, capacity, expected):
-        assert BaseOrchestrator.request_input_token_target(capacity, persisted_context=True) == expected
+    @pytest.mark.parametrize("capacity, expected_output, expected_input", [
+        (200_000, 65_536, 134_464),
+        (100_000, 65_536, 34_464),
+        (50_000, 30_000, 20_000),
+        (12_000, 6_000, 6_000),
+        (None, 65_536, 134_464),
+    ])
+    def test_persisted_context_reserves_output_within_model_capacity(self, capacity, expected_output, expected_input):
+        assert BaseOrchestrator.request_output_token_limit(capacity) == expected_output
+        assert BaseOrchestrator.request_input_token_target(capacity, persisted_context=True) == expected_input
+
+    def test_known_lower_model_output_limit_leaves_more_room_for_input(self):
+        orchestrator = BaseOrchestrator(llm=MagicMock(max_tokens=16_384, __codecrow_delegate__=None))
+        assert orchestrator.set_request_input_token_target(200_000, persisted_context=True) == 180_000
 
     def test_complete_aggregate_can_exceed_batch_target_but_not_model_capacity(self):
         orchestrator = BaseOrchestrator(llm=MagicMock())
@@ -110,7 +121,7 @@ class TestQaSemanticPackingPrimitives:
             <= 1_500
             for packet in packets
         )
-        assert BaseOrchestrator.request_input_token_target(50_000) == 30_000
+        assert BaseOrchestrator.request_input_token_target(50_000) == 20_000
         assert BaseOrchestrator.request_input_token_target(12_000) == 6_000
 
     @pytest.mark.asyncio(loop_scope="function")

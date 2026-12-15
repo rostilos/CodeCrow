@@ -585,6 +585,18 @@ class TestQaDocumentationService:
         llm = svc._create_llm()
         assert llm.temperature == 0.3
 
+    @pytest.mark.parametrize("class_name, field, model_limit, expected", [
+        ("ChatOpenRouter", "max_tokens", None, 65_536),
+        ("ChatNativeOpenAI", "max_tokens", 16_384, 16_384),
+        ("ChatGoogleGenerativeAI", "max_output_tokens", 65_536, 65_536),
+        ("ChatGoogleGenerativeAI", "max_output_tokens", 8_192, 8_192),
+    ])
+    def test_qa_respects_known_model_output_limit(self, class_name, field, model_limit, expected):
+        llm = type(class_name, (), {"profile": {"max_output_tokens": model_limit}, field: 65_536})()
+        with patch.object(LLMFactory, "create_llm", return_value=llm):
+            assert QaDocumentationService()._create_llm(max_tokens=65_536) is llm
+        assert getattr(llm, field) == expected
+
     @patch.dict("os.environ", {
         "QA_DOC_AI_PROVIDER": "openai",
         "QA_DOC_AI_MODEL": "gpt-4o",
@@ -622,4 +634,5 @@ class TestQaDocumentationService:
             task_context=None,
         )
 
+        assert svc._create_llm.call_args.kwargs["max_tokens"] == 65_536
         orchestrator_type.assert_called_once_with(llm=llm, agent_service=None)
