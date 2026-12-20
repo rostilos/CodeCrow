@@ -85,55 +85,9 @@ jobs:
             echo "image_tag=${TARGET}-${SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           fi
 
-  python-tests:
-    name: Python tests (${{ matrix.test_group }})
-    needs: resolve
-    if: ${{ !inputs.skip_build }}
-    runs-on: ubuntu-latest
-    environment: ${{ inputs.target == 'stage' && 'staging' || 'production-build' }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - test_group: rag
-            requirements: python-ecosystem/rag-pipeline/requirements.txt
-          - test_group: inference
-            requirements: python-ecosystem/inference-orchestrator/src/requirements.test.txt
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-          submodules: recursive
-          token: ${{ secrets[inputs.target == 'stage' && 'STAGE_SOURCE_TOKEN' || 'SOURCE_TOKEN'] || github.token }}
-      - name: Checkout resolved frontend revision
-        env:
-          FRONTEND_SHA: ${{ needs.resolve.outputs.frontend_sha }}
-        run: |
-          git -C frontend fetch --no-tags origin "$FRONTEND_SHA"
-          git -C frontend checkout --detach "$FRONTEND_SHA"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: ${{ matrix.requirements }}
-      - name: Install dependencies and run existing Python suites
-        env:
-          PYTHON_TEST_GROUP: ${{ matrix.test_group }}
-        run: |
-          bash deployment/ci/install-python-test-dependencies.sh
-          bash deployment/ci/python-tests.sh
-      - name: Upload Python test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.target }}-python-reports-${{ matrix.test_group }}
-          path: .ci-test-results/python/
-          retention-days: 7
-
   build:
     name: Build release images
-    needs: [resolve, python-tests]
+    needs: resolve
     if: ${{ !inputs.skip_build }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.target == 'stage' && 'staging' || 'production-build' }}
@@ -169,9 +123,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Verify deployment tooling
-        run: python3 -m unittest discover -s deployment/ci/tests -v
-      - name: Build, test and push selected services
+      - name: Build and push selected services
         env:
           ENV_WEB_FRONTEND: ${{ secrets[inputs.target == 'stage' && 'STAGE_ENV_WEB_FRONTEND' || 'ENV_WEB_FRONTEND'] }}
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
@@ -188,25 +140,22 @@ jobs:
             echo "::error::Configure the frontend build environment secret for this target."
             exit 1
           fi
-          bash deployment/ci/ci-build.sh
-      - name: Upload build logs and Java test reports
+          bash deployment/ci/ci-build.sh --release
+      - name: Upload build logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.target }}-build-reports
-          path: |
-            .ci-logs/
-            java-ecosystem/**/target/surefire-reports/
-            java-ecosystem/**/target/failsafe-reports/
+          path: .ci-logs/
+          include-hidden-files: true
           retention-days: 7
 
   release:
     name: Release metadata
-    needs: [resolve, python-tests, build]
+    needs: [resolve, build]
     if: >-
       always() && !cancelled() && needs.resolve.result == 'success' &&
-      ((inputs.skip_build && needs.build.result == 'skipped' && needs.python-tests.result == 'skipped') ||
-       (needs.build.result == 'success' && needs.python-tests.result == 'success'))
+      ((inputs.skip_build && needs.build.result == 'skipped') || needs.build.result == 'success')
     runs-on: ubuntu-latest
     outputs:
       source_sha: ${{ steps.release.outputs.source_sha }}

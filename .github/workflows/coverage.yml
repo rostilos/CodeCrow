@@ -41,8 +41,18 @@ jobs:
             python-ecosystem/inference-orchestrator/src/requirements.txt
             python-ecosystem/inference-orchestrator/src/requirements.test.txt
 
+      - name: Deployment, plugin boundary and Composer sandbox tests
+        run: |
+          python3 -m unittest discover -s deployment/ci/tests -v
+          python3 tools/validate_plugin_boundaries.py
+          python3 -m unittest discover -s analysis-plugins/domains/composer-audit/sandbox -v
+
       - name: Run repository coverage gate
         run: bash tools/coverage/check-repository-coverage.sh
+
+      - name: Review quality tests
+        if: always() && !cancelled()
+        run: .coverage-venvs/inference/bin/python -m pytest tools/review_quality/tests --tb=short
 
       - name: Publish coverage summary
         if: always()

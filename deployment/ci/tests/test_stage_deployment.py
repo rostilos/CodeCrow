@@ -226,6 +226,23 @@ class StageDeploymentTests(StageTestCase):
 
 
 class BuildTagTests(StageTestCase):
+    def test_release_packages_java_without_verification_and_stops_on_error(self):
+        mvn = self.bin / "mvn"
+        mvn.write_text('#!/bin/bash\necho "$*" > "$MAVEN_ARGS_FILE"\nexit "${RESULT:-0}"\n')
+        mvn.chmod(0o755)
+        args = self.work / "maven-args"
+        env = dict(self.env, CODECROW_DEPLOY_SERVICES="web-server", CI_LOG_DIR=str(self.work),
+                   MAVEN_ARGS_FILE=str(args), DOCKER_BUILD_RETRIES="1")
+        command = ["bash", str(ROOT / "deployment/ci/ci-build.sh"), "--release"]
+        failed = subprocess.run(command, env=dict(env, RESULT="17"), capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 17, failed.stdout + failed.stderr)
+        self.assertEqual(self.calls(), [])
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("clean package -Dmaven.test.skip=true", args.read_text())
+        self.assertNotIn("verify", args.read_text())
+        self.assertIn("--push", self.calls()[0]["args"])
+
     def test_build_uses_staging_packages_tags_and_cache(self):
         self.assert_build_tags(stage=True)
 

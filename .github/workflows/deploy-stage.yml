@@ -21,7 +21,7 @@ on:
         type: string
         default: all
       skip_build:
-        description: Redeploy existing staging images without building or testing
+        description: Redeploy existing staging images without rebuilding
         type: boolean
         default: false
       image_tag:
