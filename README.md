@@ -256,13 +256,9 @@ for the detailed invariants and failure behavior.
 
 ## Self-Hosting and Build Verification
 
-The interactive setup configures deployment and service secrets. The local
-production build fetches and checks out the latest commit
-from the frontend submodule's configured `main` branch, rejects local frontend
-drift, recreates the two isolated Python 3.11 CI environments, and runs the same
-Python, plugin-boundary, Maven `verify`, and observable-image Buildx gates as
-CI/CD. Only after every gate passes does it replace the local Compose services
-with those validated images and wait for health checks.
+The local production verifier uses the checked-out frontend, runs both Python
+groups, Maven verification, plugin and sandbox checks, and builds all six local
+images. Add `--build-only` to leave running services alone.
 
 ```bash
 cd deployment
@@ -270,13 +266,12 @@ cd deployment
 ./build/production-build.sh
 ```
 
-| Gate                | Command or CI Behavior                                                                                                            |
-| :------------------ | :-------------------------------------------------------------------------------------------------------------------------------- |
-| Java                | `cd java-ecosystem && mvn clean verify`                                                                                           |
-| Python              | CI and `production-build.sh` install each service's requirements separately, then run plugin-contract, RAG unit/integration, inference unit/integration, and review-quality suites |
-| Plugin Boundary     | `python3 tools/validate_plugin_boundaries.py` prevents concrete implementations from leaking into generic hosts                   |
-| Docker Images       | CI pushes and the local build loads images from the same contexts and observable Dockerfiles                                      |
-| Production Workflow | Manual dispatch; deployment waits for both Java/build and full Python test jobs unless explicitly deploying existing images       |
+**Repository Coverage** runs the Java, Python, deployment, plugin boundary and
+Composer sandbox tests on pull requests. Run it manually from Actions to check a
+branch. Stage and production workflows package selected images without running
+tests. They compile Java with `clean package -Dmaven.test.skip=true` when needed,
+assemble plugins and MCP JARs, and publish to GHCR. A failed build stops deployment.
+A direct push can deploy without PR test results. Production still needs approval.
 
 ## Contributing
 

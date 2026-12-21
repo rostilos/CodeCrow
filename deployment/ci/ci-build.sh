@@ -3,7 +3,7 @@
 # ci-build.sh — Runs inside the GitHub Actions runner.
 #
 # 1. Writes .env files from GitHub secrets
-# 2. Builds & tests Java artifacts when selected images need them
+# 2. Packages Java artifacts when selected images need them (--release omits verification)
 # 3. Copies MCP JARs to inference-orchestrator context when needed
 # 4. Builds selected Docker images and pushes them to GHCR
 #
@@ -25,6 +25,12 @@
 #   CODECROW_BUILD_CACHE_PREFIX — optional cache isolation (e.g. stage-)
 ###############################################################################
 set -euo pipefail
+
+case "${1:-}" in
+  "") VERIFY=true ;;
+  --release) VERIFY=false ;;
+  *) echo "Usage: $0 [--release]" >&2; exit 2 ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -219,7 +225,7 @@ echo "=========================================="
 echo "  CodeCrow CI Build"
 echo "=========================================="
 echo "Selected services: $SELECTED_SERVICES_LABEL"
-if codecrow_includes_service composer-audit "${SELECTED_SERVICES[@]}"; then
+if "$VERIFY" && codecrow_includes_service composer-audit "${SELECTED_SERVICES[@]}"; then
   python3 -m unittest discover -s analysis-plugins/domains/composer-audit/sandbox -p 'test_*.py' -v > "$CI_LOG_DIR/composer-audit-tests.log" 2>&1 || {
     print_log_tail "$CI_LOG_DIR/composer-audit-tests.log"
     exit 1
@@ -245,11 +251,19 @@ if [ -n "${ENV_WEB_FRONTEND:-}" ]; then
 fi
 
 # ── 2. Build & Test Java Artifacts ─────────────────────────────────────────
-echo "--- 1.5. Validating plugin architecture boundaries ---"
-python3 tools/validate_plugin_boundaries.py
+if "$VERIFY"; then
+  echo "--- 1.5. Validating plugin architecture boundaries ---"
+  python3 tools/validate_plugin_boundaries.py
+fi
 
 if codecrow_requires_java_artifacts "${SELECTED_SERVICES[@]}"; then
-  run_maven_verify
+  if "$VERIFY"; then
+    run_maven_verify
+  else
+    echo "--- 2. Packaging Java artifacts ---"
+    run_logged "Maven package" "$CI_LOG_DIR/maven-package.log" 1 \
+      mvn -B --no-transfer-progress -T 1C -f "$JAVA_DIR/pom.xml" clean package -Dmaven.test.skip=true -Djacoco.skip=true
+  fi
   if codecrow_includes_service "pipeline-agent" "${SELECTED_SERVICES[@]}"; then
     echo "--- 2.1. Assembling independently packaged Java plugins ---"
     python3 tools/assemble_java_plugins.py
