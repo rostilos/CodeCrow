@@ -299,6 +299,11 @@ class ChatRunware(ChatOpenAI):
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         _omit_temperature(payload)
+        # Runware AIR IDs lack native profiles. Review stages can request 131,072 tokens.
+        if self.model_name == "google:gemini@3.8-flash":
+            for key in ("max_completion_tokens", "max_output_tokens"):
+                if isinstance(payload.get(key), int):
+                    payload[key] = min(payload[key], 65_536)
         if payload.get("tools") and "messages" in payload:
             for entry, message in zip(payload["messages"], self._convert_input(input_).to_messages()):
                 if entry["role"] == "assistant" and "reasoning_content" in message.additional_kwargs:
