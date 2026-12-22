@@ -34,6 +34,7 @@ class QaDocumentationRequest(BaseModel):
     oauth_secret: Optional[str] = Field(default=None, repr=False)
     vcs_base_url: Optional[str] = None
     project_id: int
+    job_id: Optional[str] = None
     project_name: str
     pr_number: Optional[int] = None
     issues_found: int = 0
@@ -131,6 +132,7 @@ async def generate_qa_documentation(
         qa_service = QaDocumentationService()
 
         result = await run_while_connected(request, qa_service.generate(
+            job_id=payload.job_id,
             pr_change_summary=payload.pr_change_summary,
             repository_context={
                 "project_id": payload.project_id, "pr_number": payload.pr_number,

@@ -15,8 +15,18 @@ def test_optional_observer_preserves_callbacks_and_failure_does_not_block_model(
     existing, callback = object(), object()
     monkeypatch.setattr(observer, '_factory', lambda: lambda **kwargs: callback)
     model = SimpleNamespace(callbacks=[existing])
-    observer.observe_model(model, project_id=1, operation='qa_documentation', model='x', provider='p', api_key='key')
+    observer.observe_model(model, project_id=1, operation='qa_documentation', model='x', provider='p', api_key='key', job_id='job')
     assert model.callbacks == [existing, callback]
     def broken(): raise RuntimeError('unavailable')
     monkeypatch.setattr(observer, '_factory', broken)
     assert observer.observe_model(model, project_id=1, operation='command', model='x', provider='p', api_key='key') is model
+
+
+def test_observer_links_calls_to_the_host_job(monkeypatch):
+    seen = []
+    callback = SimpleNamespace(set_job_id=seen.append)
+    monkeypatch.setattr(observer, '_factory', lambda: lambda **kwargs: callback)
+    model = SimpleNamespace(callbacks=[])
+    observer.observe_model(model, project_id=1, operation='review', model='x', provider='p', api_key='key', job_id='job')
+    assert seen == ['job']
+    assert model.callbacks == [callback]

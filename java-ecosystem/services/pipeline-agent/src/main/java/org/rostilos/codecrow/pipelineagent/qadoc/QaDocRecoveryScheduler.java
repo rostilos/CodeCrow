@@ -84,7 +84,8 @@ public class QaDocRecoveryScheduler {
 
     void executeAutomatic(Job job) {
         if (!jobs.claimQaJobForExecution(job)) return;
-        try {
+        try (var context = new org.rostilos.codecrow.vcsclient.VcsRequestContext(
+                job.getProject().getId(), job.getExternalId(), "qa_documentation")) {
             var project=webhooks.loadAndInitializeProject(job.getProject().getId());
             var analysis=analyses.findByIdAndProjectId(job.getInputAnalysisId(),project.getId()).orElseThrow(
                     () -> new IllegalStateException("Source review no longer available; retry QA documentation explicitly"));

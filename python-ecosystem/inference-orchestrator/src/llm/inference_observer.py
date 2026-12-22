@@ -16,7 +16,7 @@ def _factory():
     return getattr(importlib.import_module(module), name)
 
 
-def observe_model(llm, *, project_id, operation, model, provider, api_key):
+def observe_model(llm, *, project_id, operation, model, provider, api_key, job_id=None):
     try:
         factory = _factory()
         if factory is None:
@@ -24,6 +24,8 @@ def observe_model(llm, *, project_id, operation, model, provider, api_key):
         observer = factory(project_id=project_id, operation=operation, model=model,
                            provider=provider, api_key=api_key)
         if observer is not None:
+            if job_id and hasattr(observer, "set_job_id"):
+                observer.set_job_id(job_id)
             callbacks = getattr(llm, "callbacks", None)
             if callbacks is None or isinstance(callbacks, list):
                 llm.callbacks = [*(callbacks or []), observer]

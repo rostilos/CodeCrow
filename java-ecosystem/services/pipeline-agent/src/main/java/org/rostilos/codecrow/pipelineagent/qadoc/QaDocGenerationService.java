@@ -317,6 +317,7 @@ public class QaDocGenerationService {
                                                          QaDocGenerationContext ctx) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("project_id", project.getId());
+        payload.put("job_id", org.slf4j.MDC.get("jobId"));
         payload.put("project_name", project.getName());
         payload.put("pr_number", prNumber);
         payload.put("issues_found", issuesFound);
