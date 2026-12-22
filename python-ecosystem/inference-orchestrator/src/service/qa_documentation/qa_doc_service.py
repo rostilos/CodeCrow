@@ -72,6 +72,7 @@ class QaDocumentationService:
         output_language: Optional[str] = "English",
         pr_change_summary: Optional[Dict[str, Any]] = None,
         repository_context: Optional[Dict[str, Any]] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Generate QA documentation for a completed analysis.
@@ -100,7 +101,7 @@ class QaDocumentationService:
         llm = authorize_model(llm, project_id=project_id, operation="qa_documentation",
                             model=ai_model or self._ai_model, provider=ai_provider or self._ai_provider,
                             api_key=ai_api_key or self._ai_api_key)
-        llm = observe_model(llm, project_id=project_id, operation="qa_documentation",
+        llm = observe_model(llm, project_id=project_id, operation="qa_documentation", job_id=job_id,
                             model=ai_model or self._ai_model, provider=ai_provider or self._ai_provider,
                             api_key=ai_api_key or self._ai_api_key)
 

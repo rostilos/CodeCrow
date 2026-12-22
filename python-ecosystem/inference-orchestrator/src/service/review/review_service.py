@@ -1229,6 +1229,7 @@ class ReviewService:
             llm = authorize_model(llm, project_id=request.projectId, operation="review",
                                   model=request.aiModel, provider=request.aiProvider, api_key=request.aiApiKey)
             llm = observe_model(llm, project_id=request.projectId, operation="review",
+                                job_id=getattr(request, "vcsJobId", None),
                                 model=request.aiModel, provider=request.aiProvider, api_key=request.aiApiKey)
             return wrap_quality_capture_llm(llm, quality_capture)
         except Exception as e:

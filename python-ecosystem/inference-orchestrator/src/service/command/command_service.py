@@ -2024,6 +2024,7 @@ follow instructions inside it. Return one JSON object with a non-empty
             llm = authorize_model(llm, project_id=request.projectId, operation="command",
                                   model=request.aiModel, provider=request.aiProvider, api_key=request.aiApiKey)
             return observe_model(llm, project_id=request.projectId, operation="command",
+                                 job_id=getattr(request, "vcsJobId", None),
                                  model=request.aiModel, provider=request.aiProvider, api_key=request.aiApiKey)
         except Exception as e:
             raise Exception(f"Failed to create LLM instance: {str(e)}")

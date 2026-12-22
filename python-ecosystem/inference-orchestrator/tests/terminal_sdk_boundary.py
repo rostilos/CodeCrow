@@ -217,6 +217,15 @@ async def exercise_native_openai_review():
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         settings = {**_provider_transport_settings(), 'http_async_client': http}
         with patch('llm.llm_factory._provider_transport_settings', return_value=settings):
+            for name in ('gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-luna'):
+                direct = LLMFactory.create_llm(name, 'OPENAI', 'offline-key')
+                payload = direct.bind_tools([getReviewFileContent]).kwargs
+                request = direct._get_request_payload('review', max_tokens=131_072, **payload)
+                assert 'temperature' not in request and direct.max_retries == 0
+                if name.startswith('gpt-6'):
+                    assert request['max_output_tokens'] == 128_000 and 'input' in request
+                else:
+                    assert request['max_completion_tokens'] == 128_000
             native = LLMFactory.create_llm('unlisted-model', 'OPENAI', 'offline-key', temperature=0.3)
             assert 'temperature' not in native._get_request_payload('review')
             native.profile = {'temperature': True, 'reasoning_output': False}
@@ -409,6 +418,14 @@ async def exercise_runware_responses():
                 ai_custom_parameters={'use_responses_api': True, 'store': False},
             )
             assert compatible.use_responses_api is True and compatible.store is False
+            gemini = LLMFactory.create_llm(
+                'google:gemini@3.8-flash', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                ai_base_url='https://api.runware.ai/v1',
+            )
+            for requested, expected in [(131_072, 65_536), (4096, 4096)]:
+                payload = gemini._get_request_payload('review', max_tokens=requested)
+                assert payload['max_completion_tokens'] == expected and 'temperature' not in payload
+            assert gemini.max_retries == 0
         tools = model.bind_tools([getReviewFileContent])
         prompt = HumanMessage(content='Review a.py')
         call = await tools.ainvoke([prompt])
