@@ -82,6 +82,21 @@ class ReportGeneratorTest {
     // ── createAnalysisSummary ────────────────────────────────────────────
 
     @Test
+    void linksTheSavedGraphInTheExistingReportForBothMarkdownFormats() throws Exception {
+        var analysis = buildAnalysis(List.of());
+        analysis.setPrVersion(3);
+        assertThat(generator.createMarkdownSummary(analysis, generator.createAnalysisSummary(analysis, 100L)))
+                .doesNotContain("changed-areas");
+        analysis.setPrChangeSummaryPayload("{\"toolContext\":\"private receipt\"}");
+        var summary = generator.createAnalysisSummary(analysis, 100L);
+        for (boolean spoilers : List.of(true, false)) {
+            assertThat(generator.createMarkdownSummary(analysis, summary, spoilers))
+                    .containsOnlyOnce("[View changed areas graph](https://app.example.com/dashboard/ws/projects/test-proj?prId=100&version=3&subTab=changed-areas)")
+                    .contains("[View Full Report]").doesNotContain("private receipt");
+        }
+    }
+
+    @Test
     void twentyComposerAdvisoriesUseOneFilteredSummaryWhileOtherSecurityIssuesStayInline() throws Exception {
         var issues = new java.util.ArrayList<CodeAnalysisIssue>();
         var check = new org.rostilos.codecrow.core.model.reviewcheck.ReviewCheckResult();

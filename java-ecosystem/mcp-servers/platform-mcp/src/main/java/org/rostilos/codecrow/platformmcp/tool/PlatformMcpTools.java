@@ -23,6 +23,7 @@ public class PlatformMcpTools {
     private void registerTools() {
         // Register all available tools
         register(new GetAnalysisResultsTool());
+        register(new GetChangedAreasTool());
         register(new GetIssueDetailsTool());
         register(new ListProjectAnalysesTool());
         register(new SearchIssuesTool());

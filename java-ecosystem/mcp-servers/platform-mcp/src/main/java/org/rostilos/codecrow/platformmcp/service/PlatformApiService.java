@@ -186,13 +186,16 @@ public class PlatformApiService {
      * Get analysis results for a project/PR.
      */
     public Map<String, Object> getAnalysisResults(Long pullRequestId) throws IOException {
-        StringBuilder urlBuilder = new StringBuilder(apiBaseUrl)
-                .append("/api/internal/analysis/pr/")
-                .append(pullRequestId)
-                .append("?projectId=")
-                .append(projectId);
-        
-        String url = urlBuilder.toString();
+        return getPrData(pullRequestId, "", "");
+    }
+
+    public Map<String, Object> getChangedAreas(long prNumber, Integer prVersion, int offset) throws IOException {
+        return getPrData(prNumber, "/changed-areas",
+                "&offset=" + offset + (prVersion == null ? "" : "&prVersion=" + prVersion));
+    }
+
+    private Map<String, Object> getPrData(long prNumber, String path, String query) throws IOException {
+        String url = apiBaseUrl + "/api/internal/analysis/pr/" + prNumber + path + "?projectId=" + projectId + query;
         
         Request.Builder requestBuilder = new Request.Builder()
                 .url(url)
@@ -214,8 +217,7 @@ public class PlatformApiService {
             } else if (response.code() == 404) {
                 return null;
             } else {
-                log.error("API error fetching analysis: {} - {}", response.code(), body);
-                throw new IOException("API error: " + response.code() + " - " + body);
+                throw new IOException("PR analysis request failed with HTTP " + response.code());
             }
         }
     }

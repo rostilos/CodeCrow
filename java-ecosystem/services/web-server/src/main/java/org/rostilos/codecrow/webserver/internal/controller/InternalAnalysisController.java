@@ -6,6 +6,7 @@ import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
+import org.rostilos.codecrow.webserver.analysis.service.PrChangeGraphService;
 import org.rostilos.codecrow.webserver.project.service.ProjectService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,10 +37,20 @@ public class InternalAnalysisController {
 
     private final CodeAnalysisService codeAnalysisService;
     private final ProjectService projectService;
+    private final PrChangeGraphService changeGraphs;
 
-    public InternalAnalysisController(CodeAnalysisService codeAnalysisService, ProjectService projectService) {
+    public InternalAnalysisController(CodeAnalysisService codeAnalysisService, ProjectService projectService,
+                                      PrChangeGraphService changeGraphs) {
         this.codeAnalysisService = codeAnalysisService;
         this.projectService = projectService;
+        this.changeGraphs = changeGraphs;
+    }
+
+    @GetMapping("/pr/{prNumber}/changed-areas")
+    public ResponseEntity<PrChangeGraphService.Result> changedAreas(
+            @PathVariable Long prNumber, @RequestParam Long projectId,
+            @RequestParam(required = false) Integer prVersion, @RequestParam(defaultValue = "0") int offset) {
+        return ResponseEntity.of(changeGraphs.find(projectId, prNumber, prVersion, offset));
     }
 
     /**

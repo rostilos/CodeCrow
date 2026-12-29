@@ -94,13 +94,7 @@ public class ProjectController {
         @GetMapping("/project_list")
         public ResponseEntity<List<ProjectDTO>> getUserWorkspaceProjectsList(@PathVariable String workspaceSlug) {
                 Workspace workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
-                List<Project> userWorkspaceProjects = projectService.listWorkspaceProjects(workspace.getId());
-
-                List<ProjectDTO> projectDTOs = userWorkspaceProjects.stream()
-                                .map(ProjectDTO::fromProject)
-                                .toList();
-
-                return new ResponseEntity<>(projectDTOs, HttpStatus.OK);
+                return ResponseEntity.ok(projectService.listWorkspaceProjects(workspace.getId()));
         }
 
         @GetMapping("/projects")
@@ -121,12 +115,8 @@ public class ProjectController {
                                 validPage,
                                 validSize);
 
-                List<ProjectDTO> projectDTOs = projectsPage.getContent().stream()
-                                .map(ProjectDTO::fromProject)
-                                .toList();
-
                 Map<String, Object> response = new java.util.HashMap<>();
-                response.put("projects", projectDTOs);
+                response.put("projects", projectsPage.getContent());
                 response.put("page", projectsPage.getNumber());
                 response.put("pageSize", projectsPage.getSize());
                 response.put("totalElements", projectsPage.getTotalElements());

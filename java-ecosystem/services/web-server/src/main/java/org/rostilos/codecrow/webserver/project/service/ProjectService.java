@@ -2,11 +2,14 @@ package org.rostilos.codecrow.webserver.project.service;
 
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.time.OffsetDateTime;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 
+import org.rostilos.codecrow.core.dto.project.ProjectDTO;
 import org.rostilos.codecrow.core.model.ai.AIConnection;
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.project.Project;
@@ -166,16 +169,13 @@ public class ProjectService implements IProjectService {
     }
 
     @Transactional
-    public List<Project> listWorkspaceProjects(Long workspaceId) {
-        // Use the method that fetches default branch eagerly to include stats in
-        // project list
+    public List<ProjectDTO> listWorkspaceProjects(Long workspaceId) {
         List<Project> projects = projectRepository.findByWorkspaceIdWithDefaultBranch(workspaceId);
-        ensureDefaultAnalysisBranches(projects);
-        return projects;
+        return projects.stream().map(projectListMapper(workspaceId, projects)).toList();
     }
 
     @Transactional
-    public org.springframework.data.domain.Page<Project> listWorkspaceProjectsPaginated(
+    public org.springframework.data.domain.Page<ProjectDTO> listWorkspaceProjectsPaginated(
             Long workspaceId,
             String search,
             int page,
@@ -185,8 +185,18 @@ public class ProjectService implements IProjectService {
                 size,
                 org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "id"));
         var projects = projectRepository.findByWorkspaceIdWithSearchPaginated(workspaceId, search, pageable);
-        ensureDefaultAnalysisBranches(projects.getContent());
-        return projects;
+        return projects.map(projectListMapper(workspaceId, projects.getContent()));
+    }
+
+    private java.util.function.Function<Project, ProjectDTO> projectListMapper(Long workspaceId, List<Project> projects) {
+        ensureDefaultAnalysisBranches(projects);
+        var latest = new HashMap<Long, OffsetDateTime>();
+        if (!projects.isEmpty()) {
+            var ids = projects.stream().map(Project::getId).toList();
+            codeAnalysisRepository.latestByProject(workspaceId, ids)
+                    .forEach(row -> latest.put(row.getProjectId(), row.getLastAnalysisAt()));
+        }
+        return project -> ProjectDTO.fromProject(project, latest.get(project.getId()));
     }
 
     /**

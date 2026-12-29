@@ -34,6 +34,7 @@ public class DeveloperContextService {
         result.put("available", true);
         result.put("analysisId", analysis.getId());
         result.put("prNumber", analysis.getPrNumber());
+        result.put("prVersion", analysis.getPrVersion());
         result.put("commitHash", analysis.getCommitHash());
         result.put("sourceBranch", analysis.getSourceBranchName());
         result.put("targetBranch", analysis.getBranchName());

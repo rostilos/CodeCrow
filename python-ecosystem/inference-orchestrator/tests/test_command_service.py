@@ -11,6 +11,7 @@ import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from service.command.command_service import (
+    ASK_ALLOWED_MCP_TOOLS,
     AskOutput,
     COMMAND_MAX_OUTPUT_TOKENS,
     CommandInputLimitError,
@@ -245,6 +246,9 @@ class TestBuildAskPrompt:
         result = service._build_ask_prompt(request, None, has_platform_mcp=True)
         assert "#312" in result
         assert "getIssueDetails" in result
+        assert "getChangedAreas" in ASK_ALLOWED_MCP_TOOLS
+        assert "getChangedAreas" in result
+        assert "getChangedAreas" not in service._build_ask_prompt(request, None)
 
     def test_with_deterministic_code_matches(self, service):
         request = MagicMock(

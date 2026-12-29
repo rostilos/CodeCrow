@@ -29,6 +29,38 @@ class WorkspaceControllerIT extends BaseWebServerIT {
     @SpyBean private DynamicEmailProperties emailProperties;
 
     @Test
+    void removalRevokesOnlyTheSelectedMembershipAndProtectsOwnership() {
+        for (String user : new String[]{"teamowner", "teamadmin", "teammate"}) {
+            createTestUser(user, user + "@example.com", "password123");
+        }
+        var target = Map.of("username", "teammate");
+        for (String slug : new String[]{"first-team", "other-team"}) {
+            authenticatedRequest("teamowner").body(Map.of("slug", slug, "name", slug))
+                    .post("/api/workspace/create").then().statusCode(201);
+            authenticatedRequest("teamowner").body(target)
+                    .post("/api/workspace/" + slug + "/invite").then().statusCode(200);
+        }
+        String workspace = "/api/workspace/first-team";
+        String remove = workspace + "/member/remove";
+        var admin = Map.of("username", "teamadmin");
+        authenticatedRequest("teamowner").body(Map.of("username", "teamadmin", "role", "ADMIN"))
+                .post(workspace + "/invite").then().statusCode(200);
+        authenticatedRequest("teammate").body(admin).delete(remove).then().statusCode(403);
+        authenticatedRequest("teamadmin").body(target).delete("/api/workspace/other-team/member/remove")
+                .then().statusCode(403);
+        authenticatedRequest("teamadmin").body(Map.of("username", "teamowner", "newRole", "MEMBER"))
+                .put(workspace + "/changeRole").then().statusCode(403);
+        authenticatedRequest("teamadmin").body(Map.of("username", "teamowner")).delete(remove).then().statusCode(403);
+        authenticatedRequest("teamadmin").body(admin).delete(remove).then().statusCode(403);
+        authenticatedRequest("teamadmin").body(target).delete(remove).then().statusCode(200);
+        authenticatedRequest("teammate").get(workspace + "/role").then().statusCode(403);
+        authenticatedRequest("teammate").get("/api/workspace/other-team/role").then().statusCode(200);
+        authenticatedRequest("teamowner").body(admin).delete(remove).then().statusCode(200);
+        authenticatedRequest("teamowner").get(workspace + "/members").then().statusCode(200)
+                .body("username", contains("teamowner"));
+    }
+
+    @Test
     void emailInviteRequiresTheRecipientAndTheMailboxLinkBeforeGrantingAccess() {
         doReturn(true).when(emailProperties).isEnabled();
         createTestUser("invite-owner", "invite-owner@example.com", "password123");
@@ -51,6 +83,8 @@ class WorkspaceControllerIT extends BaseWebServerIT {
                 .body("find { it.username == 'email-recipient' }.status", equalTo("PENDING"))
                 .extract().path("find { it.username == 'email-recipient' }.id");
         authenticatedRequest("email-recipient").get(workspace + "/role").then().statusCode(403);
+        authenticatedRequest("invite-owner").body(Map.of("username", "email-recipient"))
+                .delete(workspace + "/member/remove").then().statusCode(400);
         authenticatedRequest("email-recipient").post(workspace + "/invite/accept").then().statusCode(400);
         authenticatedRequest("wrong-account").body(Map.of("token", token))
                 .post(workspace + "/invite/accept").then().statusCode(400);
