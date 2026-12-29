@@ -404,17 +404,7 @@ public class PullRequestAnalysisProcessor {
 
             // === Deterministic PR issue tracking against previous iteration ===
             try {
-                if (previousAnalysis.isPresent()) {
-                    CodeAnalysis previous = previousAnalysis.get();
-                    boolean refreshedSameRecord = newAnalysis == previous
-                            || (newAnalysis.getId() != null && newAnalysis.getId().equals(previous.getId()));
-                    if (refreshedSameRecord) {
-                        log.debug("Skipping PR iteration tracking for refreshed analysis record {}",
-                                newAnalysis.getId());
-                    } else {
-                        prIssueTrackingService.trackPrIteration(newAnalysis, previous, fileContents);
-                    }
-                }
+                prIssueTrackingService.trackPrIteration(newAnalysis, previousAnalysis.orElse(null), fileContents);
             } catch (Exception trackEx) {
                 log.warn("PR issue tracking failed (non-critical): {}", trackEx.getMessage());
             }

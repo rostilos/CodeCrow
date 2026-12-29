@@ -12,6 +12,15 @@ import java.util.Optional;
 @Repository
 public interface QualityGateRepository extends JpaRepository<QualityGate, Long> {
 
+    // Resolve detached reviews by project ID without dereferencing their lazy Project.
+    @Query("""
+            SELECT g FROM Project p JOIN QualityGate g ON g.workspace.id = p.workspace.id
+            WHERE p.id = :projectId AND ((g.id = p.qualityGate.id AND g.active = true) OR g.isDefault = true)
+            ORDER BY CASE WHEN g.id = p.qualityGate.id AND g.active = true THEN 0 ELSE 1 END, g.id
+            LIMIT 1
+            """)
+    Optional<QualityGate> findForProject(Long projectId);
+
     List<QualityGate> findByWorkspaceId(Long workspaceId);
 
     List<QualityGate> findByWorkspaceIdAndActiveTrue(Long workspaceId);

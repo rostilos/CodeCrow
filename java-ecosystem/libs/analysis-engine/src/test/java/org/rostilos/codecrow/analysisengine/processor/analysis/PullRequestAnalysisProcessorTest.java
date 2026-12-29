@@ -266,6 +266,19 @@ class PullRequestAnalysisProcessorTest {
                         verify(reportingService).postAnalysisResults(eq(codeAnalysis), eq(project), anyLong(), any(), any());
                 }
 
+                @Test
+                void trackingFailureStillPublishesTheSavedReviewOnce() throws Exception {
+                        stubReviewThroughAi(Map.of("comment", "review", "issues", List.of()), EVcsProvider.GITHUB);
+                        stubPersistedUsageResult();
+                        when(prIssueTrackingService.trackPrIteration(eq(codeAnalysis), isNull(), any()))
+                                .thenThrow(new IllegalStateException("optional tracking unavailable"));
+
+                        processor.process(createRequest(), ignored -> {}, project);
+
+                        verify(aiAnalysisClient).performAnalysis(any(), any());
+                        verify(reportingService).postAnalysisResults(eq(codeAnalysis), eq(project), anyLong(), any(), any());
+                }
+
                 @ParameterizedTest @EnumSource(EVcsProvider.class)
                 void repeatedReviewAndEquivalentDiffReuseTheResultDespiteNewHistory(EVcsProvider provider) throws Exception {
                         stubReviewThroughAi(Map.of("comment", "review", "issues", List.of()), provider);

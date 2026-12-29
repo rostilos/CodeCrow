@@ -39,20 +39,31 @@ class PrTrackingPersistenceIT {
     @EntityScan("org.rostilos.codecrow.core.model")
     @EnableJpaRepositories(basePackageClasses={CodeAnalysisRepository.class,
             org.rostilos.codecrow.core.persistence.repository.branch.BranchIssueRepository.class,
-            org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository.class})
+            org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository.class,
+            org.rostilos.codecrow.core.persistence.repository.reviewcheck.ReviewCheckResultRepository.class})
     static class Config {
+        @Bean org.springframework.boot.autoconfigure.orm.jpa.HibernatePropertiesCustomizer inspectSql() {
+            return properties -> properties.put("hibernate.session_factory.statement_inspector",
+                    (org.hibernate.resource.jdbc.spi.StatementInspector) sql -> {
+                        var statements = RECORDED.get();
+                        if (statements != null) statements.add(sql.toLowerCase(java.util.Locale.ROOT));
+                        return sql;
+                    });
+        }
         @Bean org.rostilos.codecrow.core.service.CodeAnalysisService analysisService(CodeAnalysisIssueRepository issues, CodeAnalysisRepository analyses,
-                org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository gates) {
+                org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository gates,
+                org.rostilos.codecrow.core.persistence.repository.reviewcheck.ReviewCheckResultRepository checks) {
             return new org.rostilos.codecrow.core.service.CodeAnalysisService(analyses, issues, gates,
-                new org.rostilos.codecrow.core.service.qualitygate.QualityGateEvaluator(gates, org.mockito.Mockito.mock(org.rostilos.codecrow.core.service.reviewcheck.ReviewCheckResultService.class)),
+                new org.rostilos.codecrow.core.service.qualitygate.QualityGateEvaluator(gates, new org.rostilos.codecrow.core.service.reviewcheck.ReviewCheckResultService(checks)),
                 new org.rostilos.codecrow.core.service.IssueDeduplicationService(),
                 new org.rostilos.codecrow.core.service.PrChangeSummaryService(analyses, new com.fasterxml.jackson.databind.ObjectMapper()));
         }
-        @Bean PrIssueTrackingService tracking(CodeAnalysisIssueRepository issues,
-                org.rostilos.codecrow.core.service.CodeAnalysisService analysisService) {
-            return new PrIssueTrackingService(issues, mock(IssueReconciliationEngine.class), new AstScopeEnricher(), analysisService);
+        @Bean PrIssueTrackingService tracking(org.rostilos.codecrow.core.service.CodeAnalysisService analysisService) {
+            return new PrIssueTrackingService(mock(IssueReconciliationEngine.class), new AstScopeEnricher(), analysisService);
         }
     }
+    private static final ThreadLocal<List<String>> RECORDED = new ThreadLocal<>();
+
     @Autowired EntityManager em;
     @Autowired CodeAnalysisRepository analyses;
     @Autowired PrIssueTrackingService tracking;
@@ -192,10 +203,57 @@ class PrTrackingPersistenceIT {
 
         assertThatThrownBy(() -> analysisService.saveAnalysis(stale))
                 .isInstanceOf(org.springframework.orm.ObjectOptimisticLockingFailureException.class);
+        assertThatThrownBy(() -> tracking.trackPrIteration(stale, null, Map.of()))
+                .isInstanceOf(org.springframework.orm.ObjectOptimisticLockingFailureException.class);
         TestTransaction.start();
         var retained = analyses.findById(stale.getId()).orElseThrow();
         assertThat(retained.getIssues().get(0).isResolved()).isTrue();
         assertThat(retained.getTotalIssues()).isZero();
+    }
+
+    @Test @Transactional
+    void firstAndPartialReviewsPersistScopeWithoutInheritingResolution() {
+        String name = UUID.randomUUID().toString();
+        var workspace = new Workspace(name, name, "test"); em.persist(workspace);
+        var project = new Project(); project.setWorkspace(workspace); project.setNamespace(name); em.persist(project);
+        var first = analysis(project, 1, true);
+        var partial = analysis(project, 2, false);
+        partial.setStatus(AnalysisStatus.PARTIAL);
+        em.flush(); TestTransaction.flagForCommit(); TestTransaction.end();
+
+        first.getIssues().get(0).setScopeStartLine(1);
+        partial.getIssues().get(0).setScopeStartLine(1);
+        tracking.trackPrIteration(first, null, Map.of());
+        tracking.trackPrIteration(partial, first, Map.of());
+
+        TestTransaction.start();
+        assertThat(analyses.findById(first.getId()).orElseThrow().getIssues().get(0).getScopeStartLine()).isOne();
+        var saved = analyses.findById(partial.getId()).orElseThrow();
+        assertThat(saved.getIssues().get(0).getScopeStartLine()).isOne();
+        assertThat(saved.getIssues().get(0).isResolved()).isFalse();
+        assertThat(saved.getAnalysisResult()).isEqualTo(AnalysisResult.SKIPPED);
+    }
+
+    @Test @Transactional
+    void lateReviewCheckRefreshKeepsCommittedManualCounts() {
+        String name = UUID.randomUUID().toString();
+        var workspace = new Workspace(name, name, "test"); em.persist(workspace);
+        var project = new Project(); project.setWorkspace(workspace); project.setNamespace(name); em.persist(project);
+        var old = analysis(project, 1, false);
+        em.flush(); TestTransaction.flagForCommit(); TestTransaction.end(); TestTransaction.start();
+        var manual = analyses.findById(old.getId()).orElseThrow().getIssues().get(0);
+        manual.setResolved(true);
+        manual.setManualStatusResolved(true);
+        TestTransaction.flagForCommit(); TestTransaction.end();
+
+        analysisService.refreshSavedAnalysis(old, List.of());
+
+        TestTransaction.start();
+        var saved = analyses.findById(old.getId()).orElseThrow();
+        assertThat(saved.getIssues().get(0).getManualStatusResolved()).isTrue();
+        assertThat(saved.getResolvedCount()).isOne();
+        assertThat(saved.getTotalIssues()).isZero();
+        assertThat(old.getTotalIssues()).isZero();
     }
 
     @Test @Transactional
@@ -369,6 +427,7 @@ class PrTrackingPersistenceIT {
         var project = new Project(); project.setWorkspace(workspace); project.setNamespace(name);
         project.setQualityGate(gate); em.persist(project);
         var previous = analysis(project, 1, false);
+        previous.setPrChangeSummaryPayload("x".repeat(2_000_000));
         previous.getIssues().get(0).setCodeSnippet("unsafe_write(untrusted_input)");
         analysisService.saveAnalysis(previous);
         assertThat(previous.getAnalysisResult()).isEqualTo(AnalysisResult.FAILED);
@@ -377,13 +436,26 @@ class PrTrackingPersistenceIT {
         em.flush(); TestTransaction.flagForCommit(); TestTransaction.end();
 
         var history = analysisService.getAllPrAnalyses(project.getId(), 9L);
-        tracking.trackPrIteration(history.get(0), history.get(1), Map.of("a.py", "return validated\n"));
+        var statements = new java.util.ArrayList<String>();
+        RECORDED.set(statements);
+        try {
+            tracking.trackPrIteration(history.get(0), history.get(1), Map.of("a.py", "return validated\n"));
+        } finally {
+            RECORDED.remove();
+        }
+        long payloadQueries = statements.stream().filter(sql -> sql.contains("pr_change_summary_payload")).count();
+        long joined = statements.stream().filter(sql -> sql.contains("pr_change_summary_payload") &&
+                sql.contains("join code_analysis_issue")).count();
+        System.out.printf("Detached PR tracking SQL: graph statements=%d, graph joined to issues=%d%n", payloadQueries, joined);
+        assertThat(statements).isNotEmpty();
+        assertThat(payloadQueries).isZero();
         assertThat(history.get(1).getAnalysisResult()).isEqualTo(AnalysisResult.PASSED);
         TestTransaction.start();
         var saved = analyses.findById(previous.getId()).orElseThrow();
         assertThat(saved.getResolvedCount()).isOne();
         assertThat(saved.getTotalIssues()).isZero();
         assertThat(saved.getAnalysisResult()).isEqualTo(AnalysisResult.PASSED);
+        assertThat(saved.getPrChangeSummaryPayload()).isEqualTo(previous.getPrChangeSummaryPayload());
     }
 
     @Test @Transactional
@@ -398,8 +470,14 @@ class PrTrackingPersistenceIT {
         tracking.trackPrIteration(current, previous, Map.of("a.py", "risky()\n"));
 
         TestTransaction.start();
+        var tracked = current.getIssues().get(0);
+        tracked.setIntroducingCommitHash("head-1");
+        em.merge(tracked);
+        em.flush();
+        em.clear();
         var reloaded = analyses.findById(current.getId()).orElseThrow();
         assertThat(reloaded.getIssues().get(0).isResolved()).isTrue();
+        assertThat(reloaded.getIssues().get(0).getIntroducingCommitHash()).isEqualTo("head-1");
         assertThat(reloaded.getTotalIssues()).isZero();
         assertThat(reloaded.getResolvedCount()).isEqualTo(1);
     }

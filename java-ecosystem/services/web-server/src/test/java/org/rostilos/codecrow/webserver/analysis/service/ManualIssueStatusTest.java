@@ -31,7 +31,7 @@ class ManualIssueStatusTest {
         var analyses = mock(CodeAnalysisRepository.class);
         var row = mock(CodeAnalysisRepository.StatusRow.class);
         when(row.getId()).thenReturn(42L);
-        when(analyses.lockForStatusUpdate(7L, List.of(42L))).thenReturn(List.of(row));
+        when(analyses.lockForIssueStatusUpdate(7L, List.of(1L))).thenReturn(List.of(row));
         when(repository.findForStatusUpdate(7L, List.of(1L))).thenReturn(List.of(issue));
         var service = new AnalysisService(repository, mock(BranchIssueRepository.class), analyses,
                 mock(QualityGateRepository.class), mock(QualityGateEvaluator.class));

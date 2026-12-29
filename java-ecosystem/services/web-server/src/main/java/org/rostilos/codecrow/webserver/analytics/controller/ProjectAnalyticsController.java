@@ -1,5 +1,6 @@
 package org.rostilos.codecrow.webserver.analytics.controller;
 
+import jakarta.validation.Valid;
 import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
@@ -381,7 +382,7 @@ public class ProjectAnalyticsController {
     public ResponseEntity<BulkStatusUpdateResponse> bulkUpdateIssueStatus(
             @PathVariable String workspaceSlug,
             @PathVariable String projectNamespace,
-            @RequestBody BulkStatusUpdateRequest request
+            @Valid @RequestBody BulkStatusUpdateRequest request
     ) {
         // Validate workspace and project
         var workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);

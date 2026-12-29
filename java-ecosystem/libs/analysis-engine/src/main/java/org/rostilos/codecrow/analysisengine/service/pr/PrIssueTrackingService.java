@@ -9,7 +9,6 @@ import org.rostilos.codecrow.core.util.anchoring.SnippetLocator;
 import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
-import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
 import org.rostilos.codecrow.core.util.tracking.*;
 import org.slf4j.Logger;
@@ -40,16 +39,13 @@ public class PrIssueTrackingService {
 
     private static final Logger log = LoggerFactory.getLogger(PrIssueTrackingService.class);
 
-    private final CodeAnalysisIssueRepository issueRepository;
     private final IssueReconciliationEngine reconciliationEngine;
     private final AstScopeEnricher astScopeEnricher;
     private final CodeAnalysisService codeAnalysisService;
 
-    public PrIssueTrackingService(CodeAnalysisIssueRepository issueRepository,
-                                  IssueReconciliationEngine reconciliationEngine,
+    public PrIssueTrackingService(IssueReconciliationEngine reconciliationEngine,
                                   AstScopeEnricher astScopeEnricher,
                                   CodeAnalysisService codeAnalysisService) {
-        this.issueRepository = issueRepository;
         this.reconciliationEngine = reconciliationEngine;
         this.astScopeEnricher = astScopeEnricher;
         this.codeAnalysisService = codeAnalysisService;
@@ -76,9 +72,12 @@ public class PrIssueTrackingService {
             CodeAnalysis previousAnalysis,
             Map<String, String> newFileContents
     ) {
-        if (previousAnalysis == null || newAnalysis.getStatus() == AnalysisStatus.PARTIAL) {
-            log.info("Skipping tracking for first or partial PR analysis {}",
-                    newAnalysis.getId());
+        if (previousAnalysis == null || newAnalysis.getStatus() == AnalysisStatus.PARTIAL
+                || Objects.equals(newAnalysis.getId(), previousAnalysis.getId())) {
+            // First, partial and in-place reviews still have newly enriched AST scopes.
+            if (!newAnalysis.getIssues().isEmpty()) {
+                codeAnalysisService.refreshSavedAnalysis(newAnalysis, newAnalysis.getIssues());
+            }
             return new TrackingSummary(0, 0, newAnalysis.getIssues().size(), 0);
         }
 
@@ -88,10 +87,6 @@ public class PrIssueTrackingService {
                 .filter(i -> i.getAnchorSide() != org.rostilos.codecrow.core.model.codeanalysis.IssueAnchorSide.BASE).toList();
         List<CodeAnalysisIssue> prevIssues = previousAnalysis.getIssues().stream()
                 .filter(i -> i.getAnchorSide() != org.rostilos.codecrow.core.model.codeanalysis.IssueAnchorSide.BASE).toList();
-
-        if (newIssues.isEmpty() && prevIssues.isEmpty()) {
-            return new TrackingSummary(0, 0, 0, 0);
-        }
 
         // Ingestion has already matched explicit IDs and exact identities across all iterations.
         // A weak fingerprint match must never replace that lineage or close a different ancestor.
@@ -125,7 +120,6 @@ public class PrIssueTrackingService {
                     if (issue.isResolved()) unanchoredResolved++;
                     else unanchoredPersisting++;
                 }
-                issueRepository.save(issue);
                 matched++;
             }
             newOnly += tracking.getUnmatchedRaws().size();
@@ -169,7 +163,6 @@ public class PrIssueTrackingService {
                     // We update lineHash to reflect the corrected position for future tracking.
                     cai.setLineHash(svr.correctedLineHash());
                     cai.setLineHashContext(svr.correctedContextHash());
-                    issueRepository.save(cai);
                     snippetCorrected++;
                 }
             }
@@ -177,9 +170,10 @@ public class PrIssueTrackingService {
 
         ResolutionCheckResult resolutionCheck = resolveUnmatchedPreviousIssues(
                 unmatchedPreviousIssues, newAnalysis, newFileContents);
-        int resolved = resolutionCheck.resolvedCount();
-        codeAnalysisService.saveAnalysis(newAnalysis);
-        if (resolved > 0) codeAnalysisService.saveAnalysis(previousAnalysis);
+        int resolved = resolutionCheck.resolved().size();
+        // Lock the older report first, in the same order as bulk status edits.
+        if (resolved > 0) codeAnalysisService.refreshSavedAnalysis(previousAnalysis, resolutionCheck.resolved());
+        codeAnalysisService.refreshSavedAnalysis(newAnalysis, newAnalysis.getIssues());
         int sweepRevived = resolutionCheck.keptUnresolvedCount();
 
         log.info("PR tracking for analysis {}: {} matched, {} new, {} resolved " +
@@ -199,11 +193,11 @@ public class PrIssueTrackingService {
             CodeAnalysis newAnalysis,
             Map<String, String> newFileContents) {
         if (unmatchedPreviousIssues == null || unmatchedPreviousIssues.isEmpty()) {
-            return new ResolutionCheckResult(0, 0);
+            return new ResolutionCheckResult(List.of(), 0);
         }
 
         List<CodeAnalysisIssue> uniqueUnmatched = deduplicateById(unmatchedPreviousIssues);
-        int resolved = 0;
+        var resolved = new ArrayList<CodeAnalysisIssue>();
         int kept = 0;
 
         for (CodeAnalysisIssue previousIssue : uniqueUnmatched) {
@@ -240,8 +234,7 @@ public class PrIssueTrackingService {
 
             markPreviousIssueResolved(previousIssue, newAnalysis,
                     "Issue anchor removed in PR iteration");
-            issueRepository.save(previousIssue);
-            resolved++;
+            resolved.add(previousIssue);
         }
 
         return new ResolutionCheckResult(resolved, kept);
@@ -307,7 +300,7 @@ public class PrIssueTrackingService {
                 issue.getId(), newAnalysis.getPrNumber(), newAnalysis.getCommitHash(), reason);
     }
 
-    private record ResolutionCheckResult(int resolvedCount, int keptUnresolvedCount) {}
+    private record ResolutionCheckResult(List<CodeAnalysisIssue> resolved, int keptUnresolvedCount) {}
 
     // ── Trackable adapter ────────────────────────────────────────────────
 

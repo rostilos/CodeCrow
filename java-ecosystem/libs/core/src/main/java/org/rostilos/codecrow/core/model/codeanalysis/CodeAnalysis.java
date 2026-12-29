@@ -9,6 +9,7 @@ import java.util.ArrayList;
 
 @Entity
 @Table(name = "code_analysis")
+@org.hibernate.annotations.DynamicUpdate
 public class CodeAnalysis {
 
     // A late review/tracking save must not resurrect a consumed queue intent.
@@ -111,12 +112,20 @@ public class CodeAnalysis {
     }
 
     public void updateIssueCounts() {
-        this.totalIssues = (int) issues.stream().filter(i -> !i.isResolved()).count();
-        this.highSeverityCount = (int) issues.stream().filter(i -> i.getSeverity() == IssueSeverity.HIGH && !i.isResolved()).count();
-        this.mediumSeverityCount = (int) issues.stream().filter(i -> i.getSeverity() == IssueSeverity.MEDIUM && !i.isResolved()).count();
-        this.lowSeverityCount = (int) issues.stream().filter(i -> i.getSeverity() == IssueSeverity.LOW && !i.isResolved()).count();
-        this.infoSeverityCount = (int) issues.stream().filter(i -> i.getSeverity() == IssueSeverity.INFO && !i.isResolved()).count();
-        this.resolvedCount = (int) issues.stream().filter(CodeAnalysisIssue::isResolved).count();
+        var counts = new IssueCounts();
+        for (var issue : issues) {
+            counts.add(issue.isResolved(), issue.getSeverity(), issue.getIssueCategory(), 1);
+        }
+        updateIssueCounts(counts);
+    }
+
+    public void updateIssueCounts(IssueCounts counts) {
+        totalIssues = counts.open();
+        highSeverityCount = counts.bySeverity(IssueSeverity.HIGH);
+        mediumSeverityCount = counts.bySeverity(IssueSeverity.MEDIUM);
+        lowSeverityCount = counts.bySeverity(IssueSeverity.LOW);
+        infoSeverityCount = counts.bySeverity(IssueSeverity.INFO);
+        resolvedCount = counts.resolved();
     }
 
     public Long getId() { return id; }

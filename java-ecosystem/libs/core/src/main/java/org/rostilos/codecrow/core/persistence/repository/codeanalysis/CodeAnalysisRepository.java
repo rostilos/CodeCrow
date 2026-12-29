@@ -23,12 +23,20 @@ public interface CodeAnalysisRepository extends JpaRepository<CodeAnalysis, Long
         AnalysisResult getAnalysisResult();
     }
 
-    // Serialize concurrent edits of the same report before counting. Keep large review payloads in the DB.
+    // Acquire report locks in a stable order before Hibernate loads any versioned issue rows.
     @Query(value = """
             SELECT id, status, analysis_result AS "analysisResult" FROM code_analysis
-            WHERE project_id = :projectId AND id IN (:ids) ORDER BY id FOR UPDATE
+            WHERE project_id = :projectId
+              AND id IN (SELECT analysis_id FROM code_analysis_issue WHERE id IN (:issueIds))
+            ORDER BY id FOR UPDATE
             """, nativeQuery = true)
-    List<StatusRow> lockForStatusUpdate(@Param("projectId") Long projectId, @Param("ids") List<Long> ids);
+    List<StatusRow> lockForIssueStatusUpdate(Long projectId, List<Long> issueIds);
+
+    @Query(value = """
+            SELECT id, status, analysis_result AS "analysisResult" FROM code_analysis
+            WHERE project_id = :projectId AND id = :id FOR UPDATE
+            """, nativeQuery = true)
+    Optional<StatusRow> lockForCountRefresh(Long projectId, Long id);
 
     @Modifying
     @Query("""

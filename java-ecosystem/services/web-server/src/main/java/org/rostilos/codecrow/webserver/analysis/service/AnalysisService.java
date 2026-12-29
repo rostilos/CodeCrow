@@ -6,7 +6,6 @@ import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueCounts;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.model.project.Project;
-import org.rostilos.codecrow.core.model.qualitygate.QualityGate;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
@@ -112,12 +111,14 @@ public class AnalysisService {
         boolean resolved = request.isResolved();
         if (ids.isEmpty()) return Map.of();
         Long projectId = project.getId();
+        var reports = codeAnalysisRepository.lockForIssueStatusUpdate(projectId, ids);
+        if (reports.isEmpty()) return Map.of();
+
         var issues = issueRepository.findForStatusUpdate(projectId, ids);
         if (issues.isEmpty()) return Map.of();
 
         // Only read the proxy ID. Loading an analysis also loads its potentially large saved change graph.
         var byAnalysis = issues.stream().collect(Collectors.groupingBy(i -> i.getAnalysis().getId()));
-        var reports = codeAnalysisRepository.lockForStatusUpdate(projectId, List.copyOf(byAnalysis.keySet()));
         var branchIssues = branchIssueRepository.findForOriginStatusUpdate(projectId,
                 issues.stream().map(CodeAnalysisIssue::getId).toList());
         var now = OffsetDateTime.now();
@@ -142,10 +143,11 @@ public class AnalysisService {
         }
         updateBranchCopies(branchIssues, request, now);
 
-        var gate = getQualityGateForProject(project);
+        var gate = qualityGateRepository.findForProject(projectId).orElse(null);
         var updated = new HashMap<Long, IssueStatusUpdateResponse>();
         for (var report : reports) {
             Long analysisId = report.getId();
+            if (!byAnalysis.containsKey(analysisId)) continue;
             var counts = IssueCounts.fromGroups(issueRepository.countForAnalysis(projectId, analysisId));
             var result = gate == null ? report.getAnalysisResult()
                     : qualityGateEvaluator.evaluateCounts(projectId, analysisId, report.getStatus(), gate, counts).result();
@@ -203,16 +205,5 @@ public class AnalysisService {
         issues.stream().map(BranchIssue::getBranch).distinct().forEach(branch ->
                 branch.updateIssueCounts(IssueCounts.fromGroups(
                         branchIssueRepository.countByBranchIdGroupedByStatusSeverityAndCategory(branch.getId()))));
-    }
-
-    private QualityGate getQualityGateForProject(Project project) {
-        var workspace = project.getWorkspace();
-        if (workspace == null) return null;
-        var assigned = project.getQualityGate();
-        if (assigned != null) {
-            var gate = qualityGateRepository.findByIdAndWorkspaceId(assigned.getId(), workspace.getId());
-            if (gate.isPresent() && gate.get().isActive()) return gate.get();
-        }
-        return qualityGateRepository.findDefaultWithConditions(workspace.getId()).orElse(null);
     }
 }

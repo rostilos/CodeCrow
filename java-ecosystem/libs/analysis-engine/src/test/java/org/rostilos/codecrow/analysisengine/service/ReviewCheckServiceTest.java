@@ -45,7 +45,7 @@ class ReviewCheckServiceTest {
             assertThat(AiAnalysisRequestImpl.builder().withPreviousAnalysisData(Optional.of(analysis)).build().getPreviousCodeAnalysisIssues()).hasSize(1);
         }
         verify(fixture.plugin, times(3)).check(any());
-        verify(fixture.analyses, times(3)).saveAnalysis(any());
+        verify(fixture.analyses, times(3)).refreshSavedAnalysis(any(), eq(List.of()));
     }
 
     @Test

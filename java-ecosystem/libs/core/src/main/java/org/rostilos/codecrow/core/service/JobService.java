@@ -131,8 +131,9 @@ public class JobService {
      */
     @Transactional
     public Job queueWebhookJob(Job job, String webhookPayload) {
-        Job persisted = jobRepository.findById(job.getId()).orElseThrow(
+        Job persisted = jobRepository.findByIdForUpdate(job.getId()).orElseThrow(
                 () -> new IllegalArgumentException("Job not found: " + job.getId()));
+        if (persisted.runsPrAnalysisCommand() && persisted.getStatus() != JobStatus.PENDING) return persisted;
         persisted.setStatus(JobStatus.QUEUED);
         persisted.setCurrentStep("Waiting for pipeline worker");
         persisted = jobRepository.save(persisted);
@@ -383,7 +384,11 @@ public class JobService {
         return true;
     }
 
-    private boolean ownsQaExecution(Job receipt, Job current) {
+    private boolean needsCommandReceipt(Job job) {
+        return job != null && (job.getJobType() == JobType.QA_DOC_COMMAND || job.runsPrAnalysisCommand());
+    }
+
+    private boolean ownsCommandExecution(Job receipt, Job current) {
         if (current == null) return false;
         if (receipt.getStartedAt() == null) {
             return current.getStatus() == JobStatus.PENDING || current.getStatus() == JobStatus.QUEUED;
@@ -419,9 +424,9 @@ public class JobService {
      */
     @Transactional
     public Job completeJob(Job job) {
-        if (job != null && job.getJobType() == JobType.QA_DOC_COMMAND) {
+        if (needsCommandReceipt(job)) {
             Job current = jobRepository.findByIdForUpdate(job.getId()).orElse(null);
-            if (!ownsQaExecution(job, current)) return current == null ? job : current;
+            if (!ownsCommandExecution(job, current)) return current == null ? job : current;
             job = current;
         }
 
@@ -503,9 +508,9 @@ public class JobService {
      */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public Job failJob(Job job, String errorMessage) {
-        if (job != null && job.getJobType() == JobType.QA_DOC_COMMAND) {
+        if (needsCommandReceipt(job)) {
             Job current = jobRepository.findByIdForUpdate(job.getId()).orElse(null);
-            if (!ownsQaExecution(job, current)) return current == null ? job : current;
+            if (!ownsCommandExecution(job, current)) return current == null ? job : current;
             job = current;
         }
 
@@ -553,9 +558,9 @@ public class JobService {
      */
     @Transactional
     public Job skipJob(Job job, String reason) {
-        if (job != null && job.getJobType() == JobType.QA_DOC_COMMAND) {
+        if (needsCommandReceipt(job)) {
             Job current = jobRepository.findByIdForUpdate(job.getId()).orElse(null);
-            if (!ownsQaExecution(job, current)) return current == null ? job : current;
+            if (!ownsCommandExecution(job, current)) return current == null ? job : current;
             job = current;
         }
 
@@ -872,8 +877,8 @@ public class JobService {
                 threshold, PageRequest.of(0, Math.max(1, limit)));
     }
 
-    public List<Job> findAbandonedRunningWebhookJobs(OffsetDateTime threshold, int limit) {
-        return jobRepository.findAbandonedRunningWebhookJobs(
+    public List<Job> findAbandonedWebhookJobs(OffsetDateTime threshold, int limit) {
+        return jobRepository.findAbandonedWebhookJobs(
                 threshold, PageRequest.of(0, Math.max(1, limit)));
     }
 
@@ -884,8 +889,8 @@ public class JobService {
     }
 
     @Transactional
-    public boolean failAbandonedRunningWebhookJob(Long jobId, OffsetDateTime threshold) {
-        return jobRepository.failAbandonedRunningWebhookJob(
+    public boolean failAbandonedWebhookJob(Long jobId, OffsetDateTime threshold) {
+        return jobRepository.failAbandonedWebhookJob(
                 jobId, threshold, OffsetDateTime.now(),
                 "Worker outcome is unknown after inactivity; paid work was not replayed. Retry explicitly after checking the previous execution") == 1;
     }

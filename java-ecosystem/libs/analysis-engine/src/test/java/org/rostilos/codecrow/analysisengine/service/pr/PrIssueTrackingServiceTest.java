@@ -13,6 +13,7 @@ import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueCategory;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
+import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
 import org.rostilos.codecrow.core.util.tracking.IssueFingerprint;
 import org.rostilos.codecrow.core.util.tracking.LineHashSequence;
 
@@ -27,6 +28,7 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 class PrIssueTrackingServiceTest {
 
+    @Mock private CodeAnalysisRepository analyses;
     @Mock private CodeAnalysisIssueRepository issueRepository;
     @Mock private IssueReconciliationEngine reconciliationEngine;
 
@@ -36,14 +38,12 @@ class PrIssueTrackingServiceTest {
     @BeforeEach
     void setUp() {
         astScopeEnricher = new AstScopeEnricher();
-        var analyses = mock(org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository.class);
-        lenient().when(analyses.save(any())).thenAnswer(inv -> inv.getArgument(0));
         var gateRepository = mock(org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository.class);
         var analysisService = new org.rostilos.codecrow.core.service.CodeAnalysisService(analyses, issueRepository,
                 gateRepository, new org.rostilos.codecrow.core.service.qualitygate.QualityGateEvaluator(gateRepository, org.mockito.Mockito.mock(org.rostilos.codecrow.core.service.reviewcheck.ReviewCheckResultService.class)),
                 new org.rostilos.codecrow.core.service.IssueDeduplicationService(),
                 new org.rostilos.codecrow.core.service.PrChangeSummaryService(analyses, new com.fasterxml.jackson.databind.ObjectMapper()));
-        service = new PrIssueTrackingService(issueRepository, reconciliationEngine, astScopeEnricher, analysisService);
+        service = new PrIssueTrackingService(reconciliationEngine, astScopeEnricher, analysisService);
     }
 
     @AfterEach
@@ -70,15 +70,18 @@ class PrIssueTrackingServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.NullSource
-    @org.junit.jupiter.params.provider.ValueSource(strings = "same-source-line")
-    void movedUntitledFindingNeedsSourceEvidenceToInheritAResolution(String lineHash) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({
+            "src/App.txt, , false",
+            "src/App.txt, same-source-line, true",
+            "src/Other.txt, same-source-line, false"
+    })
+    void movedUntitledFindingNeedsEvidenceInTheSameFile(String path, String lineHash, boolean sameSource) throws Exception {
         var previous = analysis(10L, 42L, 1, "old");
         var current = analysis(11L, 42L, 2, "new");
         for (var review : List.of(previous, current)) {
             var finding = new CodeAnalysisIssue();
             setId(finding, review == previous ? 100L : 101L);
-            finding.setFilePath("src/App.txt");
+            finding.setFilePath(review == previous ? "src/App.txt" : path);
             finding.setLineNumber(review == previous ? 10 : 120);
             finding.setReason("The update path does not verify the current workspace.");
             finding.setIssueCategory(IssueCategory.BUG_RISK);
@@ -91,7 +94,6 @@ class PrIssueTrackingServiceTest {
 
         var result = service.trackPrIteration(current, previous, Map.of());
 
-        boolean sameSource = lineHash != null;
         assertThat(result.matchedCount()).isEqualTo(sameSource ? 1 : 0);
         assertThat(current.getTotalIssues()).isEqualTo(sameSource ? 0 : 1);
         var latest = current.getIssues().get(0);
@@ -114,7 +116,7 @@ class PrIssueTrackingServiceTest {
 
         assertThat(prevIssue.isResolved()).isFalse();
         assertThat(summary.resolvedCount()).isZero();
-        verify(issueRepository, never()).save(prevIssue);
+        verify(issueRepository, never()).saveAll(List.of(prevIssue));
     }
 
     @Test
@@ -126,8 +128,6 @@ class PrIssueTrackingServiceTest {
         CodeAnalysisIssue prevIssue = issue(100L, "src/App.txt", 2, "riskyCall();", previousContent);
         previous.addIssue(prevIssue);
 
-        when(issueRepository.save(any(CodeAnalysisIssue.class))).thenAnswer(inv -> inv.getArgument(0));
-
         PrIssueTrackingService.TrackingSummary summary = service.trackPrIteration(
                 current, previous,
                 Map.of("src/App.txt", currentContent));
@@ -138,12 +138,22 @@ class PrIssueTrackingServiceTest {
         assertThat(prevIssue.getResolvedAnalysisId()).isEqualTo(11L);
         assertThat(prevIssue.getResolvedDescription()).contains("anchor removed");
         assertThat(summary.resolvedCount()).isEqualTo(1);
-        verify(issueRepository).save(prevIssue);
+        verify(issueRepository).saveAll(List.of(prevIssue));
     }
 
-    private static CodeAnalysis analysis(Long id, Long prNumber, int prVersion, String commitHash) throws Exception {
+    private CodeAnalysis analysis(Long id, Long prNumber, int prVersion, String commitHash) throws Exception {
         CodeAnalysis analysis = new CodeAnalysis();
         setId(analysis, id);
+        var project = new org.rostilos.codecrow.core.model.project.Project();
+        setId(project, 1L);
+        analysis.setProject(project);
+        lenient().when(analyses.lockForCountRefresh(1L, id))
+                .thenReturn(java.util.Optional.of(mock(CodeAnalysisRepository.StatusRow.class)));
+        lenient().when(issueRepository.findForStatusUpdate(eq(1L), argThat(ids ->
+                ids != null && analysis.getIssues().stream().anyMatch(i -> ids.contains(i.getId())))))
+                .thenAnswer(inv -> analysis.getIssues());
+        lenient().when(issueRepository.countForAnalysis(1L, id)).thenAnswer(inv -> analysis.getIssues().stream()
+                .map(i -> new Object[]{i.isResolved(), i.getSeverity(), i.getIssueCategory(), 1L}).toList());
         analysis.setPrNumber(prNumber);
         analysis.setPrVersion(prVersion);
         analysis.setCommitHash(commitHash);

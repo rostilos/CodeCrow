@@ -991,6 +991,43 @@ public class CodeAnalysisService {
         return codeAnalysisRepository.save(analysis);
     }
 
+    /**
+     * Tracking and optional checks operate on already saved reviews. Merging a detached
+     * review joins its change graph to every issue, even when only counters changed.
+     */
+    public void refreshSavedAnalysis(CodeAnalysis analysis, List<CodeAnalysisIssue> changes) {
+        Long projectId = analysis.getProject().getId();
+        var saved = codeAnalysisRepository.lockForCountRefresh(projectId, analysis.getId()).orElseThrow();
+        if (!changes.isEmpty()) {
+            // Load the managed rows in one query before merging, preserving optimistic version checks.
+            var ids = changes.stream().map(CodeAnalysisIssue::getId).toList();
+            var rows = issueRepository.findForStatusUpdate(projectId, ids);
+            if (rows.size() != ids.size() || rows.stream().anyMatch(i -> !analysis.getId().equals(i.getAnalysis().getId()))) {
+                throw new IllegalStateException("Tracked issues no longer belong to analysis " + analysis.getId());
+            }
+            // Keep the managed versions for the subsequent provenance update.
+            Collections.copy(changes, issueRepository.saveAll(changes));
+        }
+        // Detached findings may predate a manual decision made while optional checks ran.
+        var counts = IssueCounts.fromGroups(issueRepository.countForAnalysis(projectId, analysis.getId()));
+        analysis.updateIssueCounts(counts);
+        analysis.setAnalysisResult(saved.getAnalysisResult());
+        if (saved.getStatus() == AnalysisStatus.PARTIAL) {
+            analysis.setAnalysisResult(AnalysisResult.SKIPPED);
+        } else {
+            try {
+                qualityGateRepository.findForProject(projectId).ifPresent(gate ->
+                        analysis.setAnalysisResult(qualityGateEvaluator.evaluateCounts(
+                                projectId, analysis.getId(), saved.getStatus(), gate, counts).result()));
+            } catch (RuntimeException unavailable) {
+                log.warn("Quality gate refresh unavailable for analysis {}: {}", analysis.getId(), unavailable.getMessage());
+            }
+        }
+        codeAnalysisRepository.updateIssueCounts(projectId, analysis.getId(), analysis.getTotalIssues(),
+                analysis.getHighSeverityCount(), analysis.getMediumSeverityCount(), analysis.getLowSeverityCount(),
+                analysis.getInfoSeverityCount(), analysis.getResolvedCount(), analysis.getAnalysisResult(), OffsetDateTime.now());
+    }
+
     public CodeAnalysis saveAnalysis(CodeAnalysis analysis) {
         analysis.updateIssueCounts();
         if (analysis.getStatus() == AnalysisStatus.PARTIAL) {

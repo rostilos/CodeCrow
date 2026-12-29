@@ -19,12 +19,20 @@ import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalys
 import org.rostilos.codecrow.core.persistence.repository.project.ProjectRepository;
 import org.rostilos.codecrow.core.persistence.repository.workspace.WorkspaceRepository;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
+import org.rostilos.codecrow.webserver.analysis.dto.request.IssueStatusUpdateRequest;
+import org.rostilos.codecrow.webserver.analysis.service.AnalysisService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static org.awaitility.Awaitility.await;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.*;
@@ -41,6 +49,9 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
         }
     }
 
+    @Autowired private TransactionTemplate transactions;
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private AnalysisService statusService;
     @Autowired private QualityGateRepository gates;
     @Autowired private ReviewCheckResultRepository checks;
     @Autowired private WorkspaceRepository workspaceRepository;
@@ -73,6 +84,41 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
         partial.getIssues().get(2).setResolved(true);
         partial.updateIssueCounts();
         partial = analysisRepository.saveAndFlush(partial);
+    }
+
+    @Test
+    void bothBulkEndpointsRequireIssueIdsButAllowAnEmptySelection() {
+        for (String url : List.of(base + "/issues/bulk-status",
+                "/api/review-history/project/mixed/pull-requests/branches/issues/bulk-status")) {
+            for (String body : List.of("{\"isResolved\":true}", "{\"issueIds\":null,\"isResolved\":true}")) {
+                authenticatedRequest("reviewer").body(body).put(url).then().statusCode(400)
+                        .body("issueIds", not(emptyOrNullString()));
+            }
+            authenticatedRequest("reviewer").body("{\"issueIds\":[],\"isResolved\":true}").put(url)
+                    .then().statusCode(200).body("successCount", equalTo(0)).body("failureCount", equalTo(0));
+        }
+    }
+
+    @Test
+    void concurrentReopenReadsTheVersionCommittedByTheFirstStatusEdit() throws Exception {
+        Long id = completed.getIssues().get(0).getId();
+        var pending = transactions.execute(status -> {
+            statusService.updateIssueStatus(project, id, new IssueStatusUpdateRequest(true, "First edit"));
+            var owner = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+            var second = CompletableFuture.supplyAsync(() -> authenticatedRequest("reviewer")
+                    .body(java.util.Map.of("issueIds", List.of(id), "isResolved", false))
+                    .put(base + "/issues/bulk-status"));
+            // Commit only after PostgreSQL confirms the other request is waiting on this transaction.
+            await().atMost(10, TimeUnit.SECONDS).until(() -> jdbc.queryForObject(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))",
+                    Boolean.class, owner));
+            return second;
+        });
+        pending.get(10, TimeUnit.SECONDS).then().statusCode(200).body("successCount", equalTo(1));
+        var saved = analysisRepository.findByIdWithIssues(completed.getId()).orElseThrow();
+        assertThat(saved.getIssues().get(0).getManualStatusResolved()).isFalse();
+        assertThat(saved.getResolvedCount()).isZero();
+        assertThat(saved.getHighSeverityCount()).isOne();
     }
 
     @Test

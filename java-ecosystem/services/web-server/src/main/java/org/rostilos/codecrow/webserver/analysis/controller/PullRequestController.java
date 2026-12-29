@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
+import jakarta.validation.Valid;
 import org.rostilos.codecrow.core.model.workspace.Workspace;
 import org.rostilos.codecrow.core.model.reconcile.ReconcileTask;
 import org.rostilos.codecrow.core.model.reconcile.ReconcileTaskStatus;
@@ -322,7 +323,7 @@ public class PullRequestController {
     public ResponseEntity<BulkStatusUpdateResponse> bulkUpdateBranchIssueStatus(
             @PathVariable String workspaceSlug,
             @PathVariable String projectNamespace,
-            @RequestBody BulkStatusUpdateRequest request
+            @Valid @RequestBody BulkStatusUpdateRequest request
     ) {
         Workspace workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
         Project project = projectService.getProjectByWorkspaceAndNamespace(workspace.getId(), projectNamespace);

@@ -29,8 +29,8 @@ class PipelineRecoveryTest {
         when(project.getId()).thenReturn(20L); when(job.getTriggerSource()).thenReturn(JobTriggerSource.PIPELINE);
         when(job.getJobType()).thenReturn(branch ? JobType.BRANCH_ANALYSIS : JobType.PR_ANALYSIS);
         if (abandoned) {
-            when(jobs.findAbandonedRunningWebhookJobs(any(), eq(20))).thenReturn(List.of(job));
-            when(jobs.failAbandonedRunningWebhookJob(eq(1L), any())).thenReturn(true);
+            when(jobs.findAbandonedWebhookJobs(any(), eq(20))).thenReturn(List.of(job));
+            when(jobs.failAbandonedWebhookJob(eq(1L), any())).thenReturn(true);
         } else {
             when(jobs.findRecoverableWebhookJobs(any(), eq(50))).thenReturn(List.of(job));
             when(jobs.claimRecoverableWebhookJob(eq(1L), any())).thenReturn(true);
@@ -60,7 +60,7 @@ class PipelineRecoveryTest {
     @Test void abandonedRunningJobFailsWithoutAnotherPaidExecution() throws Exception {
         var scheduler = scheduler(Runnable::run, false, true);
         scheduler.recoverAcceptedJobs();
-        verify(jobs).failAbandonedRunningWebhookJob(eq(1L), any());
+        verify(jobs).failAbandonedWebhookJob(eq(1L), any());
         verifyNoInteractions(processor, pipelineJobs);
     }
     @Test void missingLegacyPayloadAndCrossProjectPayloadTerminateWithDiagnostic() throws Exception {
