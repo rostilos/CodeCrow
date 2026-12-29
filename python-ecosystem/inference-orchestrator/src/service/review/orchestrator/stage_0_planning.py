@@ -245,6 +245,7 @@ async def execute_stage_0_planning(
                 llm,
                 prompt,
                 ReviewPlan,
+                task="planning",
                 effort=ReasoningEffort.LOW,
                 label="stage-0-planning",
             )
@@ -272,7 +273,7 @@ async def execute_stage_0_planning(
     try:
         response = await invoke_review_model("stage_0_planning", llm.ainvoke,
             prompt,
-            **reasoning_request_kwargs(llm, ReasoningEffort.LOW),
+            **reasoning_request_kwargs(llm, ReasoningEffort.LOW, task="planning"),
         )
         content = extract_llm_response_text(response)
         if not content.strip():

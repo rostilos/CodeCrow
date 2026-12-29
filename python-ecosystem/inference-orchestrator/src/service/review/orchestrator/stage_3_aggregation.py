@@ -22,6 +22,7 @@ from service.review.orchestrator.inference_policy import (
     build_review_inference_profile,
 )
 from service.review.orchestrator.stage_3_mcp_verification import (
+    STAGE3_REPORT_OUTPUT_RESERVE,
     Stage3McpRuntime,
     _location_line,
     execute_stage_3_mcp_verification,
@@ -412,8 +413,8 @@ def _stage_3_input_token_target(request: ReviewRequestDto) -> int:
         getattr(request, "maxAllowedTokens", None),
         200_000,
     )
-    if model_context_tokens > 20_000:
-        model_safe_target = model_context_tokens - 20_000
+    if model_context_tokens > STAGE3_REPORT_OUTPUT_RESERVE:
+        model_safe_target = model_context_tokens - STAGE3_REPORT_OUTPUT_RESERVE
     else:
         # Preserve generation room even for an unusually small provider hint.
         model_safe_target = max(1, model_context_tokens // 2)
@@ -461,7 +462,7 @@ async def _invoke_stage_3_report(
 ) -> Dict[str, Any]:
     response = await invoke_review_model("stage_3_aggregation", llm.ainvoke,
         prompt,
-        **reasoning_request_kwargs(llm, reasoning_effort),
+        **reasoning_request_kwargs(llm, reasoning_effort, task="aggregation"),
     )
     if (
         _response_finished_by_length(response)
@@ -477,6 +478,7 @@ async def _invoke_stage_3_report(
             **reasoning_request_kwargs(
                 fallback_llm,
                 ReasoningEffort.NONE,
+                task="aggregation",
             ),
         )
     return {"report": extract_llm_response_text(response), "dismissed_issue_ids": []}

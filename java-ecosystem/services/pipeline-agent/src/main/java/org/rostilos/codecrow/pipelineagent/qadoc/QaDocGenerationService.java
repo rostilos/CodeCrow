@@ -449,6 +449,10 @@ public class QaDocGenerationService {
             payload.put("ai_provider", aiConn.getProviderKey().name().toLowerCase());
             payload.put("ai_model", aiConn.getAiModel());
             payload.put("ai_api_key", tokenEncryptionService.decrypt(aiConn.getApiKeyEncrypted()));
+            String parameters = aiConnectionResolver.parametersFor(project, aiConn);
+            if (parameters != null) {
+                payload.put("ai_custom_parameters", objectMapper.readTree(parameters));
+            }
             if (aiConn.getBaseUrl() != null) {
                 payload.put("ai_base_url", aiConn.getBaseUrl());
             }

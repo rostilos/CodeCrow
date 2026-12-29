@@ -3,6 +3,7 @@ from llm.reasoning_policy import ReasoningEffort, reasoning_request_kwargs
 from service.review.execution_scheduler import invoke_review_model
 from service.review.inference_usage import record_compute_decision
 
+import asyncio
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from langchain.agents.middleware.types import (
 )
 from langchain.agents.structured_output import OutputToolBinding, ToolStrategy
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.channels import UntrackedValue
@@ -83,6 +84,12 @@ def agent_model_call_limit(
 ) -> int:
     """Return the hard call ceiling without charging synthesis to exploration."""
     return exploration_model_calls + (2 if structured_output else 1)
+
+
+def agent_graph_recursion_limit(exploration_model_calls: int, *, structured_output: bool) -> int:
+    """Allow graph hooks and tool nodes to run within the independent model-call limit."""
+    turns = agent_model_call_limit(exploration_model_calls, structured_output=structured_output)
+    return max(50, 6 * turns)
 
 
 def _supports_parallel_tool_control(model: Any) -> bool:
@@ -199,6 +206,33 @@ def _single_structured_output_tool_name(
     # class-shaped test boundary and compatible ToolStrategy implementations.
     name = getattr(getattr(response_format, "schema", None), "__name__", None)
     return name if isinstance(name, str) and name else None
+
+
+class MuseToolMiddleware(AgentMiddleware):
+    """Serialize MCP execution within one agent, without limiting other reviews."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = asyncio.Lock()
+
+    async def awrap_tool_call(self, request, handler):
+        async with self._lock:
+            return await handler(request)
+
+    async def awrap_model_call(self, request, handler):
+        response = await handler(request)
+        if not isinstance(request.response_format, ToolStrategy):
+            return response
+        terminal = _single_structured_output_tool_name(request.response_format)
+        for message in response.result:
+            if not isinstance(message, AIMessage) or len(message.tool_calls) < 2:
+                continue
+            reads = [call for call in message.tool_calls if call["name"] != terminal]
+            if reads and len(reads) < len(message.tool_calls):
+                # A proposed answer cannot account for reads from the same turn.
+                logger.info("Muse deferred a mixed terminal response until MCP results arrive")
+                return ModelResponse(result=[message.model_copy(update={"tool_calls": reads, "content": ""})])
+        return response
 
 
 class InitialRequiredToolMiddleware(AgentMiddleware):
@@ -414,6 +448,21 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
 
     def _prepare_request(self, request: ModelRequest) -> ModelRequest:
         completed_calls = request.state.get("run_model_call_count", 0)
+        glimmer = (getattr(unwrap_llm_delegate(request.model), "model_name", None)
+                   == "muse-glimmer-1.5-30b-nvfp4")
+        if glimmer and any(isinstance(m, AIMessage) and m.invalid_tool_calls for m in request.messages):
+            # Muse parses every historical argument as JSON, even when LangChain
+            # already rejected the call. Keep the ID and error on the wire. Never
+            # turn an invalid call into an executable one or edit graph state.
+            rejected = {m.tool_call_id for m in request.messages
+                        if isinstance(m, ToolMessage) and m.status == "error"}
+            request = request.override(messages=[
+                m.model_copy(update={"invalid_tool_calls": [
+                    {**call, "args": "{}"} if call.get("id") in rejected else call
+                    for call in m.invalid_tool_calls
+                ]}) if isinstance(m, AIMessage) and m.invalid_tool_calls else m
+                for m in request.messages
+            ])
         synthesis_start = self._state_synthesis_start(request.state)
         response_format = request.response_format
         model_settings = _openrouter_model_settings(
@@ -451,7 +500,7 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
             return request.override(model_settings=model_settings)
 
         if self._terminal_effort is not None:
-            model_settings.update(reasoning_request_kwargs(request.model, self._terminal_effort))
+            model_settings.update(reasoning_request_kwargs(request.model, self._terminal_effort, task="synthesis"))
         if synthesis_start is None:
             synthesis_start = self._exploration_model_calls
         synthesis_attempt = completed_calls - synthesis_start + 1
@@ -487,7 +536,18 @@ class FinalResponseReserveMiddleware(AgentMiddleware):
                 "parameters": schema.model_json_schema(),
             },
         }] if schema is not None and schema_tool_name else [])
+        messages = request.messages
+        # Glimmer's native tool parser can pick a read from the transcript
+        # even when the only advertised tool is the named response schema.
+        # Keep the reminder local to synthesis, after the last observation.
+        if glimmer and final_tools and schema_tool_name == "FileReviewBatchOutput":
+            messages = [*messages, HumanMessage(content=(
+                "Submit the completed review now by calling FileReviewBatchOutput exactly once. "
+                "Cover every requested file using the evidence already gathered. "
+                "Repository tools are closed. Follow the advertised schema and any correction above."
+            ))]
         return request.override(
+            messages=messages,
             tools=final_tools,
             tool_choice=schema_tool_name,
             response_format=None if final_tools else response_format,
@@ -914,6 +974,8 @@ class RecursiveMCPAgent(MCPAgent):
             middleware.append(InitialRequiredToolMiddleware(
                 tool_name=self._initial_required_tool_name,
             ))
+        if "ChatMuseGlimmer" in llm_class_names(self.llm):
+            middleware.append(MuseToolMiddleware())
         middleware.append(EvidenceAcquisitionMiddleware())
         middleware.append(ModelCallLimitMiddleware(
             run_limit=final_response_middleware.max_model_calls,

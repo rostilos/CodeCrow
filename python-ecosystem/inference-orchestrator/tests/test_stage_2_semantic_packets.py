@@ -46,6 +46,26 @@ def _packet_input() -> Stage2SemanticPacketInput:
     )
 
 
+def test_graph_packing_measures_groups_without_crossing_core_boundaries(monkeypatch):
+    module = stage_2_semantic_packets
+    probes = []
+
+    def size(_, packet):
+        probes.append(len(packet.units))
+        return len(packet.units)
+
+    monkeypatch.setattr(module, "_render_stage_2_packet", size)
+    monkeypatch.setattr(module, "_estimated_prompt_tokens", lambda n: n)
+    records = [module._Stage2Unit(key=str(i), optional_enrichment_only=True,
+        change_records=(module.ChangeContextRecord(str(i), "graph_edges", i, ()),)) for i in range(513)]
+    core = module._Stage2Unit(key="source", full_pr_parts=("diff",))
+    sequence = [*records, core, records[-1]]
+    packets = module._pack_rendered_units(sequence, None, 200)
+    assert [len(p.units) for p in packets] == [200, 200, 113, 1, 1]
+    assert [unit for packet in packets for unit in packet.units] == sequence
+    assert len(probes) < 50
+
+
 def test_typed_packet_builder_matches_legacy_field_adapter():
     packet_input = _packet_input()
 

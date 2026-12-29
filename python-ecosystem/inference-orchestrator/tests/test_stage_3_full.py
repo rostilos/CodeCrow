@@ -1005,9 +1005,12 @@ class TestStage3McpVerification:
         llm.bind_tools.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")
+    @pytest.mark.parametrize("context,output", [(30_000, None), (200_000, 195_000)])
     async def test_oversized_tool_transcript_fails_open_without_clipping(
         self,
         monkeypatch,
+        context,
+        output,
     ):
         monkeypatch.setattr(
             stage_3_module,
@@ -1025,7 +1028,7 @@ class TestStage3McpVerification:
         request = SimpleNamespace(
             projectVcsWorkspace="workspace",
             projectVcsRepoSlug="repo",
-            maxAllowedTokens=30_000,
+            maxAllowedTokens=context,
         )
         tool_response = SimpleNamespace(
             content="",
@@ -1042,6 +1045,7 @@ class TestStage3McpVerification:
         bound_llm = MagicMock()
         bound_llm.ainvoke = AsyncMock(return_value=tool_response)
         llm = MagicMock()
+        llm.max_tokens = output
         llm.bind_tools.return_value = bound_llm
         llm.ainvoke = AsyncMock(return_value=SimpleNamespace(
             content="plain fallback report"

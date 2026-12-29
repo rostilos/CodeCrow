@@ -303,6 +303,24 @@ async def test_large_sequential_scan_reserves_parallel_review_time(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_large_cumulative_graph_keeps_the_current_scan_and_saved_graph(monkeypatch):
+    monkeypatch.setattr(scan, "supports_structured_output", lambda llm: False)
+    graph = dict(paths=["a.py","b.py","c.py"], entities=[["file",i] for i in range(3)],
+                 edges=[[0,1,0,[1]], [1,2,1,[1]]], relationKinds=[["calls","calls"],["other","x"*50000]],
+                 encoding="Full file graph.", coverage={})
+    monkeypatch.setattr(scan, "graph_prompt_context", lambda *args: graph)
+    answer = dict(summary="Changed a", files=[dict(path="a.py", summary="Replaces old with new")])
+    invoke = AsyncMock(return_value=SimpleNamespace(content=json.dumps(answer)))
+    result = await scan.scan_pr_changes(SimpleNamespace(ainvoke=invoke),
+        request(rawDiff=diff("a.py"), changedFiles=["a.py"], maxAllowedTokens=40_000))
+    assert invoke.await_count == 1 and result["semanticStatus"] == "complete"
+    prompt = invoke.await_args.args[0]
+    assert result["scanReceipts"][0]["promptContextScope"] == "batch_graph"
+    assert "Assigned file graph records" in prompt and "+new" in prompt and "x"*50000 not in prompt
+    assert len(graph["edges"]) == 2 and len(graph["relationKinds"][1][1]) == 50000
+
+
+@pytest.mark.asyncio
 async def test_malformed_scan_fails_open_with_all_file_facts(monkeypatch):
     monkeypatch.setattr(scan, "supports_structured_output", lambda llm: False)
     llm = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(content="invalid")))
@@ -352,6 +370,46 @@ def test_large_diff_parts_are_lossless_and_include_missing_paths():
     records = [record for batch in batches for record in batch]
     assert "".join(record["diff"] for record in records if record["path"] == "a.py") == parsed.files[0].content
     assert len(batches) > 20 and files[-1]["scanStatus"] == "unavailable"
+
+
+def test_review_prompts_summarize_only_declared_png_bytes():
+    from model.multi_stage import ReviewFile
+    from service.review.orchestrator import stage_1_file_review as stage1
+    from service.review.orchestrator.stage_2_cross_file import _build_stage_2_prompts
+    from service.review.pr_evidence import build_pr_evidence_ledger
+
+    image = ("iVBORw0KGgoAAAANSUhEUgAAAAgAAAABCAIAAABsYngUAAAAIUlEQVR4nGNg"
+             "ZGJmYWVj5+Dk4ubh5eMXEBQSFhEVE5cAAApBAS0L47YyAAAAAElFTkSuQmCC")
+    raw = (diff("data.json") + f'+"image/png": "{image}",\n'
+           + f'+data:image/png;base64,{image[:24]} {image[24:]}&quot;\n'
+           + f'+"source": "{image}"\n+"image/png": "{image[:-4]}"\n+keep()')
+    parsed = scan.process_complete_diff(raw)
+    original = parsed.files[0].content
+    files, batches = scan._scan_records(parsed, [], 60)
+    prompt = "".join(r["diff"] for batch in batches for r in batch)
+    assert prompt.count("[PNG 8x1, 90 bytes, sha256=") == 2
+    assert f'+"source": "{image}"\n+"image/png": "{image[:-4]}"\n+keep()' in prompt
+    assert prompt.splitlines()[-4].endswith("&quot;")
+    assert parsed.files[0].content == original and image in parsed.files[0].hunks[0].content
+    assert files[0]["ranges"] == [{"base": [1, 1], "head": [1, 1]}]
+    req = request(rawDiff=raw, changedFiles=["data.json"], maxAllowedTokens=200_000)
+    prepared = stage1._build_stage_1_prepared_context(req, parsed, False)
+    prepared.file_content_by_path["data.json"] = f'"image/png": "{image}"'
+    material = stage1._prepare_stage1_prompt_material(req,
+        [{"file": ReviewFile(path="data.json"), "priority": "MEDIUM"}], prepared, False)
+    assert material.batch_files_data[0]["diff"] == prompt
+    assert "[PNG 8x1" in material.batch_files_data[0]["current_code"]
+    assert "data.json" not in material.complete_current_file_paths
+    assert image in prepared.file_content_by_path["data.json"]
+    ledger = build_pr_evidence_ledger(parsed, parsed, incremental=True)
+    prompts = _build_stage_2_prompts(
+        repo_slug="repo", pr_title="Images", commit_hash="head", stage_1_findings_json="[]",
+        architecture_context="", migrations="", cross_file_concerns=[], project_rules="",
+        task_context="", task_history_context="", evidence_ledger=ledger,
+    )
+    assert all(f'"image/png": "{image}"' not in text for text in prompts)
+    assert "[PNG 8x1" in "".join(prompts)
+    assert f'"image/png": "{image}"' in ledger.full_pr_context
 
 
 def test_scan_records_preserve_binary_format_without_inventing_source():

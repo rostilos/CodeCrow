@@ -186,6 +186,7 @@ class PromptBuilder:
         batch_boundary_context: str = "",
         directory_tool_available: bool = False,
         partial_tool_inventory=None,
+        directory_ref: str = "",
     ) -> str:
         """
         Build prompt for Stage 1: Batch File Review.
@@ -369,7 +370,7 @@ tools are available below; choose a focused lookup for a remaining question.)"""
             if directory_tool_available:
                 prompt += (
                     "\nRepository path discovery: getDirectoryByPath(workspace="
-                    f"{vcs_workspace}, projectKey={vcs_repo_slug}, branch={target_branch}, dirPath=...) "
+                    f"{vcs_workspace}, projectKey={vcs_repo_slug}, branch={directory_ref or target_branch}, dirPath=...) "
                     "lists one directory (use an empty dirPath for the root). For a missing or guessed path, "
                     "list its parent and follow a plausible child, including package index files, before "
                     "concluding source is unavailable. In a request-bound local review, listings include "

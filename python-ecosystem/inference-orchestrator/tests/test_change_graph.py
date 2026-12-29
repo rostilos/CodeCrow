@@ -999,6 +999,11 @@ async def test_paged_base_and_proposed_graph_keeps_incoming_consumers_and_depend
     ids = {n['id'] for n in result['nodes']}
     assert all(o['source'] in ids and o['target'] in ids for e in result['edges'] for o in e['observations'])
     compact = graph_prompt_context(result, ['changed.py'])
+    for records in (graph.units, graph.relations):
+        for key, values in records.items():
+            records[key] = dict(reversed(values.items()))
+    graph.snapshots = dict(reversed(graph.snapshots.items()))
+    assert json.dumps(graph_prompt_context(graph.render(), ['changed.py'])) == json.dumps(compact)
     assert sum(sum(row[3]) for row in compact['edges']) == len(result['edges'])
     for row in compact['edges']:
         counts = row[3] + [0] * (4 - len(row[3]))
@@ -1261,6 +1266,27 @@ async def test_dense_symbol_graph_does_not_skip_semantic_scan(monkeypatch):
     assert len(result['graph']['edges']) == len(edges)
     assert len(focused['symbolDetail']['edges']) == len(edges)
     assert all(o['attributes']['signature'] for e in result['graph']['edges'] for o in e['observations'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('model,path,grouped', [
+    ('muse-glimmer-1.5-30b-nvfp4', 'pkg/pnpm-lock.yaml', True),
+    ('muse-glimmer-1.5-30b-nvfp4', 'app.py', False),
+    ('test', 'pkg/pnpm-lock.yaml', False),
+])
+async def test_lockfile_summary_keeps_the_diff_and_single_scan(monkeypatch, model, path, grouped):
+    monkeypatch.setattr(scan, 'supports_structured_output', lambda _: False)
+    raw = f'diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n'
+    req = request(rawDiff=raw, changedFiles=[path])
+    req.aiModel = model
+    response = dict(summary='Changed version', files=[dict(path=path, summary='Updated dependency')],
+                    changeAreas=[], relationships=[])
+    invoke = AsyncMock(return_value=SimpleNamespace(content=json.dumps(response)))
+    result = await scan.scan_pr_changes(SimpleNamespace(ainvoke=invoke), req)
+    invoke.assert_awaited_once()
+    prompt = invoke.await_args.args[0]
+    assert ('Group repetitive lockfile entries' in prompt) is grouped
+    assert '-old' in prompt and '+new' in prompt and result['semanticStatus'] == 'complete'
 
 
 @pytest.mark.asyncio

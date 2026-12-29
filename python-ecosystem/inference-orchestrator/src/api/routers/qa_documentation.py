@@ -52,6 +52,7 @@ class QaDocumentationRequest(BaseModel):
     ai_model: Optional[str] = None
     ai_api_key: Optional[str] = None
     ai_base_url: Optional[str] = None
+    ai_custom_parameters: Optional[Dict[str, Any]] = None
 
     # Raw PR diff from VCS platform — NO truncation, full diff
     diff: Optional[str] = None
@@ -156,6 +157,7 @@ async def generate_qa_documentation(
             ai_model=payload.ai_model,
             ai_api_key=payload.ai_api_key,
             ai_base_url=payload.ai_base_url,
+            ai_custom_parameters=payload.ai_custom_parameters,
             diff=payload.diff,
             delta_diff=payload.delta_diff,
             previous_documentation=payload.previous_documentation,

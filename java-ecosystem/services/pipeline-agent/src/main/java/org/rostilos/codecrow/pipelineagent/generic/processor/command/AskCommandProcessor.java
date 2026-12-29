@@ -490,7 +490,7 @@ public class AskCommandProcessor implements CommentCommandProcessor {
                 aiConnection.getAiModel(),
                 decryptedApiKey,
                 aiConnection.getBaseUrl(),
-                aiConnection.getCustomParameters(),
+                aiConnectionResolver.parametersFor(project, aiConnection),
                 question,
                 prId,
                 repositoryBranch,

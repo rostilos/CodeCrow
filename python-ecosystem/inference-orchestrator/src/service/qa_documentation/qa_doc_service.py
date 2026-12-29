@@ -58,6 +58,7 @@ class QaDocumentationService:
         ai_model: Optional[str] = None,
         ai_api_key: Optional[str] = None,
         ai_base_url: Optional[str] = None,
+        ai_custom_parameters: Optional[Dict[str, Any]] = None,
         diff: Optional[str] = None,
         delta_diff: Optional[str] = None,
         previous_documentation: Optional[str] = None,
@@ -93,6 +94,7 @@ class QaDocumentationService:
             ai_model=ai_model,
             ai_api_key=ai_api_key,
             ai_base_url=ai_base_url,
+            ai_custom_parameters=ai_custom_parameters,
             max_tokens=BaseOrchestrator.request_output_token_limit(context_tokens),
         )
 
@@ -150,6 +152,7 @@ class QaDocumentationService:
         ai_model=None,
         ai_api_key=None,
         ai_base_url=None,
+        ai_custom_parameters=None,
         max_tokens=None,
     ):
         """Create LLM instance. Prefers per-request credentials over server-level env vars."""
@@ -162,6 +165,7 @@ class QaDocumentationService:
             ai_api_key=api_key,
             temperature=0.3,  # Slightly creative for documentation
             ai_base_url=ai_base_url,
+            ai_custom_parameters=ai_custom_parameters,
             max_tokens=max_tokens,
         )
         profile = getattr(llm, "profile", None)

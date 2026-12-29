@@ -624,11 +624,16 @@ class ChangeGraph:
                                       changedFile=canonical(resolved_path) in self.files)
                 signature = ['unresolved', label, canonical(resolved_path or (origin or {}).get('path'))]
             return key, signature
+        # Parallel reads finish in arbitrary order. Assign prompt table indices
+        # from stable identities so unchanged evidence renders identically.
         for snapshot, units in self.units.items():
-            for unit in units.values():
+            for unit_id in sorted(units):
+                unit = units[unit_id]
                 if affected(unit, snapshot):
                     node(unit, snapshot, unit.get('name'))
-            for relation in self.relations[snapshot].values():
+            relations = self.relations[snapshot]
+            for evidence_id in sorted(relations):
+                relation = relations[evidence_id]
                 origin = relation.get('origin') or {}
                 source, target = relation.get('sourceUnit'), relation.get('targetUnit')
                 paths = {canonical(p) for p in relation.get('relatedPaths', [])}
@@ -701,7 +706,7 @@ class ChangeGraph:
                            ('partial' if nodes or edges else 'unavailable')
                            if unrepresented or self.omissions else 'complete')
         return dict(scope='Indexed dependency neighborhood of changed lines, symbols and files; external or dynamic targets may be unresolved.',
-            snapshots=self.snapshots, nodes=list(nodes.values()), edges=list(edges.values()),
+            snapshots=dict(sorted(self.snapshots.items())), nodes=list(nodes.values()), edges=list(edges.values()),
             coverage=dict(status=coverage_status,
                 queriedPaths=sorted(self.seen), unrepresentedPaths=unrepresented,
                 omissions=list(self.omissions),

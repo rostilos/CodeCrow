@@ -1,7 +1,7 @@
 package org.rostilos.codecrow.webserver.ai.provider;
 
-import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
+import org.rostilos.codecrow.core.model.ai.ReasoningPolicy;
 import org.rostilos.codecrow.core.model.ai.AIProviderKey;
 import org.rostilos.codecrow.core.model.ai.LlmModel;
 import org.slf4j.Logger;
@@ -9,7 +9,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
-import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestTemplate;
 
@@ -26,7 +25,7 @@ public class AnthropicModelFetcher implements LlmModelFetcher {
     private static final Logger logger = LoggerFactory.getLogger(AnthropicModelFetcher.class);
 
     // Anthropic models with tool support and their context windows
-    // Anthropic doesn't have a public models list API, so we maintain a static list
+    // Offline fallback when the site has no Anthropic sync credential.
     private static final List<AnthropicModelInfo> ANTHROPIC_MODELS = List.of(
             // Claude 4.5 family (latest)
             new AnthropicModelInfo("claude-opus-4-5-20260115", "Claude Opus 4.5", 200000, true),
@@ -67,7 +66,6 @@ public class AnthropicModelFetcher implements LlmModelFetcher {
 
     @Override
     public boolean isConfigured() {
-        // We use a static list, so always configured
         return true;
     }
 
@@ -76,8 +74,9 @@ public class AnthropicModelFetcher implements LlmModelFetcher {
         List<LlmModel> models = new ArrayList<>();
         OffsetDateTime now = OffsetDateTime.now();
 
-        // If API key is configured, we could try to validate models, but Anthropic
-        // doesn't have a public models list endpoint yet, so we use static list
+        var settings = siteSettingsProvider.getLlmSyncSettings();
+        String key = settings == null ? null : settings.anthropicApiKey();
+        if (key != null && !key.isBlank()) return fetchCatalog(key, minContextWindow);
 
         for (AnthropicModelInfo modelInfo : ANTHROPIC_MODELS) {
             if (modelInfo.contextWindow < minContextWindow) {
@@ -100,6 +99,48 @@ public class AnthropicModelFetcher implements LlmModelFetcher {
         }
 
         logger.info("Loaded {} Anthropic models from static list", models.size());
+        return models;
+    }
+
+    private List<LlmModel> fetchCatalog(String key, int minContextWindow) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("x-api-key", key);
+        headers.set("anthropic-version", "2023-06-01");
+        List<LlmModel> models = new ArrayList<>();
+        Set<String> cursors = new java.util.HashSet<>();
+        String cursor = null;
+        do {
+            String url = "https://api.anthropic.com/v1/models?limit=1000";
+            var response = restTemplate.exchange(cursor == null ? url : url + "&after_id={cursor}",
+                    HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class, cursor);
+            JsonNode page = response.getBody();
+            if (page == null || !page.path("data").isArray())
+                throw new IllegalStateException("Missing Anthropic model catalogue");
+            for (JsonNode row : page.path("data")) {
+                String id = row.path("id").asText("");
+                int context = row.path("max_input_tokens").asInt(0);
+                if (!id.startsWith("claude-") || context < minContextWindow) continue;
+                LlmModel model = new LlmModel();
+                model.setModelId(id);
+                model.setDisplayName(row.path("display_name").asText(id));
+                model.setProviderKey(AIProviderKey.ANTHROPIC);
+                model.setContextWindow(context);
+                model.setSupportsTools(true);
+                model.setLastSyncedAt(OffsetDateTime.now());
+                JsonNode effort = row.path("capabilities").path("effort");
+                if (effort.isObject()) {
+                    var levels = ReasoningPolicy.LEVELS.stream()
+                            .filter(l -> effort.path(l).path("supported").asBoolean()).toList();
+                    if (!levels.isEmpty() || !effort.path("supported").asBoolean(true))
+                        model.setReasoningLevels(levels);
+                }
+                models.add(model);
+            }
+            cursor = page.path("has_more").asBoolean() ? page.path("last_id").asText("") : null;
+            if (cursor != null && (cursor.isBlank() || !cursors.add(cursor)))
+                throw new IllegalStateException("Invalid Anthropic model cursor");
+        } while (cursor != null);
+        if (models.isEmpty()) throw new IllegalStateException("No compatible Anthropic models returned");
         return models;
     }
 

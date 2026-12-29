@@ -876,6 +876,7 @@ async def _invoke_semantic_dedup_decision(
     if supports_structured_output(llm):
         invocation = await invoke_structured_output(
             llm, prompt, SemanticDeduplicationDecision,
+            task="reconciliation",
             effort=ReasoningEffort.LOW, label=label,
         )
         return await resolve_structured_output(
@@ -883,7 +884,7 @@ async def _invoke_semantic_dedup_decision(
         )
     logger.info("Structured output skipped for %s; using prompt JSON parsing", label)
     response = await invoke_review_model("reconciliation", llm.ainvoke,
-        prompt, **reasoning_request_kwargs(llm, ReasoningEffort.LOW),
+        prompt, **reasoning_request_kwargs(llm, ReasoningEffort.LOW, task="reconciliation"),
     )
     return await parse_llm_response(
         extract_llm_response_text(response), SemanticDeduplicationDecision, llm,

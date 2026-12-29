@@ -80,7 +80,7 @@ from model.multi_stage import (
 )
 from model.output_schemas import CodeReviewIssue
 from llm.reasoning_policy import ReasoningEffort
-from utils.diff_processor import DiffChangeType, DiffFile, DiffProcessor, ProcessedDiff
+from utils.diff_processor import DiffChangeType, DiffFile, DiffProcessor, ProcessedDiff, process_complete_diff
 
 
 # ── chunk_files ──────────────────────────────────────────────────
@@ -2243,6 +2243,46 @@ class TestRenderedInputPacking:
             assert len(context['files']) == len(context['changeAreas']) == 1
             assert _estimated_prompt_tokens(prompt) <= _stage1_batch_token_limit(request)
 
+    def test_large_file_summary_cannot_prevent_lossless_diff_sharding(self, caplog):
+        path = "src/large.mjs"
+        lines = [f"+const line{i} = '{'x' * 80}';\n" for i in range(950)]
+        raw = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+               f"@@ -1 +1,{len(lines)} @@\n-old\n" + "".join(lines))
+        request = _packing_request([path], None)
+        request.prChangeSummary = dict(summary="Overview", files=[dict(path=path, summary="details " * 10000)])
+        prepared = _build_stage_1_prepared_context(request, process_complete_diff(raw), False)
+        batch = self._batch([path])
+        units = _expand_oversized_stage1_evidence_batches([batch], request, prepared, False, 12_000)
+        assert len(units) > 1
+        assert "omitting optional PR change context" in caplog.text
+        prompts = [_render_stage1_prompt(
+            _prepare_stage1_prompt_material(request, unit, prepared, False), ""
+        )[0] for unit in units]
+        assert all(_estimated_prompt_tokens(prompt) <= 12_000 for prompt in prompts)
+        assert [line for prompt in prompts for line in prompt.splitlines(keepends=True)
+                if line.startswith("+const line")] == lines
+        assert prepared.change_context["files"] == request.prChangeSummary["files"]
+        assert "_omit_change_context" not in batch[0]
+
+    def test_packing_uses_the_bound_graph_view_and_direct_review_keeps_its_context(self):
+        from service.review.orchestrator import stage_1_file_review as stage
+        path = "src/document.ts"
+        request = _bind_exact_proposed_tree(_packing_request([path], None))
+        request.useMcpTools = True
+        tools = SimpleNamespace(available_tool_names={"getReviewFileContent", "queryCodeGraph"})
+        prepared = _build_stage_1_prepared_context(request, None, False)
+        prepared.change_context = {"summary": "Overview", "graph": {"detail": "expanded graph data"}}
+        prepared.change_records = tuple(stage.change_context_records(prepared.change_context))
+        _, structural, _ = stage._stage1_tool_inventory(request, tools)
+        prepared.structural_agent_mode = bool(structural)
+        material = _prepare_stage1_prompt_material(request, self._batch([path]), prepared, False)
+        estimate = _render_stage1_prompt(material, "")[0]
+        assert estimate == _render_stage1_prompt(material, "", structural_tools_available=True)[0]
+        assert "Overview" in estimate and "expanded graph data" not in estimate
+        assert "expanded graph data" in _render_stage1_prompt(material, "", structural_tools_available=False)[0]
+        request.ragReviewCollectionTarget = None
+        assert not stage._stage1_tool_inventory(request, tools)[1]
+
     def test_agent_repository_tools_use_the_pinned_target_revision(self):
         request = _packing_request(["src/a.py"], None)
         request.useMcpTools = True
@@ -2267,6 +2307,17 @@ class TestRenderedInputPacking:
 
         assert "TARGET BRANCH/REVISION REF: target-head-sha" in prompt
         assert "TARGET BRANCH/REVISION REF: main" not in prompt
+
+        request.localRepoPath = "/mounted/repo"
+        request.localRepoTargetBranch = "mounted-base"
+        original, _ = _render_stage1_prompt(material, "", use_mcp_tools=True, directory_tool_available=True)
+        assert "branch=target-head-sha, dirPath=" in original
+        request.aiModel = "muse-glimmer-1.5-30b-nvfp4"
+        glimmer, _ = _render_stage1_prompt(material, "", use_mcp_tools=True, directory_tool_available=True)
+        assert glimmer == original.replace("branch=target-head-sha, dirPath=", "branch=mounted-base, dirPath=")
+        request.localRepoPath = None
+        unbound, _ = _render_stage1_prompt(material, "", use_mcp_tools=True, directory_tool_available=True)
+        assert unbound == original
 
     def test_agent_repository_tools_fall_back_to_request_target_head(self):
         request = _packing_request(["src/a.py"], None)

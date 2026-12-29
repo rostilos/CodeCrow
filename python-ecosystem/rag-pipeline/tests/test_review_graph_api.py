@@ -47,6 +47,29 @@ def _binding():
     }
 
 
+def test_exact_graph_lookup_accepts_pathless_mcp_calls_only_within_bound_generation():
+    from pydantic import ValidationError
+
+    binding = _binding()
+    binding.pop("focus_paths")
+    query = ReviewGraphQueryRequest(**binding, focus_paths=[], pattern="symbol_search", target="Service.run")
+    assert query.focus_paths == []
+    assert ReviewGraphQueryRequest(**binding, evidence_id="relation:exact").focus_paths == []
+    directory = ReviewGraphQueryRequest(**binding, pattern="file_search", target="conftest.py",
+                                        focus_paths=["src/backend/shared/ws/tests/", "src/backend/shared/ws/tests"])
+    assert directory.focus_paths == ["src/backend/shared/ws/tests"]
+    for path in ("../escape", "../escape/", "/", "/etc/", "src//", "src/../"):
+        with pytest.raises(ValidationError):
+            ReviewGraphQueryRequest(**binding, focus_paths=[path], target="Service.run")
+    with pytest.raises(ValidationError):
+        ReviewTraverseRequest(**binding, focus_paths=["src/tests/"], start="Service.run")
+    with pytest.raises(ValidationError):
+        ReviewTraverseRequest(**binding, focus_paths=[], start="Service.run")
+    for missing in ("workspace", "project", "review_generation_manifest_sha256"):
+        with pytest.raises(ValidationError):
+            ReviewGraphQueryRequest(**{k: v for k, v in binding.items() if k != missing}, target="Service.run")
+
+
 def test_operation_models_share_normalized_review_binding_and_bounded_defaults():
     minimal = ReviewMinimalContextRequest(
         **_binding(),

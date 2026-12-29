@@ -364,6 +364,7 @@ async def _invoke_stage_2_llm(
                 llm,
                 prompt,
                 CrossFileAnalysisResult,
+                task="cross_file",
                 effort=effort,
                 label=f"stage-2-{label}",
                 max_tokens=output_token_limit,
@@ -392,7 +393,7 @@ async def _invoke_stage_2_llm(
         response = await invoke_review_model("stage_2_cross_file", llm.ainvoke,
             prompt,
             **output_token_request_kwargs(llm, output_token_limit),
-            **reasoning_request_kwargs(llm, effort),
+            **reasoning_request_kwargs(llm, effort, task="cross_file"),
         )
         content = extract_llm_response_text(response)
         if not content.strip():

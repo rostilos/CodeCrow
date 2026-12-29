@@ -6,6 +6,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse, urlunparse
 from pydantic import SecretStr
 from langchain_openai import ChatOpenAI
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_anthropic import ChatAnthropic
 from langchain_core.utils.utils import secret_from_env
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -177,6 +178,65 @@ def _anthropic_output_cap(ai_model: str, requested: Optional[int]) -> int:
         )
         return profile_max
     return configured
+
+
+class ChatMuseGlimmer(ChatOpenAI):
+    """Native tool calls, with output constraints enforced by the review graph."""
+
+    def with_structured_output(self, schema=None, *, method="json_schema", strict=None, **kwargs):
+        if method == "function_calling":
+            return super().with_structured_output(schema, method=method, **kwargs)
+        # Use LangChain's content parser. The SDK's schema parser expects a
+        # provider-populated parsed field that Muse never returns.
+        if schema is not None:
+            if hasattr(schema, "model_json_schema"):
+                contract = schema.model_json_schema()
+            elif isinstance(schema, dict) and "type" in schema and schema["type"] != "function":
+                contract = schema
+            else:
+                contract = convert_to_openai_tool(schema)["function"]["parameters"]
+            kwargs["response_format"] = {"type": "json_schema", "json_schema": {"schema": contract}}
+        return super().with_structured_output(schema, method="json_mode", **kwargs)
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        # The SDK merges extra_body after LangChain has bound the agent tools.
+        extra = dict(payload.get("extra_body") or {})
+        for key in ("tools", "tool_choice", "parallel_tool_calls", "response_format"):
+            if key in extra:
+                payload[key] = extra.pop(key)
+        if "extra_body" in payload:
+            payload["extra_body"] = extra
+        payload.pop("parallel_tool_calls", None)
+        choice = payload.pop("tool_choice", None)
+        output = payload.pop("response_format", None)
+        instructions = []
+        if payload.get("tools"):
+            payload["tool_choice"] = "auto"
+            payload["tools"] = [
+                {**tool, "function": {k: v for k, v in tool["function"].items() if k != "strict"}}
+                if tool.get("type") == "function" else tool
+                for tool in payload["tools"]
+            ]
+            if isinstance(choice, dict):
+                choice = choice.get("function", {}).get("name") or choice.get("name")
+            if choice in ("required", "any", True):
+                instructions.append("Call exactly one native tool this turn. Use the response tool alone when ready to finish.")
+            elif choice and choice not in ("auto", "none"):
+                instructions.append(f"Call only the native tool {choice} this turn, exactly once.")
+            else:
+                instructions.append("Call at most one native tool per turn. Wait for its result before continuing.")
+        if output:
+            instruction = "Return exactly one JSON object. Do not wrap it in Markdown."
+            schema = (output.model_json_schema() if hasattr(output, "model_json_schema")
+                      else output.get("json_schema", {}).get("schema"))
+            if schema is not None:
+                instruction += "\nThe object must conform to this JSON Schema:\n" + json.dumps(
+                    schema, ensure_ascii=False, separators=(",", ":"),
+                )
+            instructions.append(instruction)
+        payload["messages"][:0] = [{"role": "system", "content": text} for text in instructions]
+        return payload
 
 
 class ChatOpenRouter(ChatOpenAI):
@@ -875,6 +935,15 @@ class LLMFactory:
             )
 
         provider = LLMFactory._normalize_provider(ai_provider)
+        ai_custom_parameters = dict(ai_custom_parameters or {})
+        policy = ai_custom_parameters.pop("codecrow_reasoning", None)
+
+        def configured(model):
+            # Keep internal preferences off the wire and local to this request.
+            if isinstance(policy, dict):
+                object.__setattr__(model, "_codecrow_reasoning", dict(policy))
+            return model
+
         if temperature is None:
             temperature = DEFAULT_TEMPERATURE
         logger.info("Creating LLM instance: provider=%s, model=%s, requested_temperature=%s",
@@ -899,7 +968,7 @@ class LLMFactory:
                 kwargs["extra_body"] = {"provider": dict(routing)}
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
-            return ChatOpenRouter(**kwargs)
+            return configured(ChatOpenRouter(**kwargs))
         
         # Direct OpenAI provider
         if provider == "openai":
@@ -911,7 +980,7 @@ class LLMFactory:
             )
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
-            return ChatNativeOpenAI(**kwargs)
+            return configured(ChatNativeOpenAI(**kwargs))
         
         # Direct Anthropic provider
         if provider == "anthropic":
@@ -926,7 +995,7 @@ class LLMFactory:
                 max_tokens=anthropic_max_tokens,
                 **_provider_transport_settings(),
             )
-            return ChatAnthropic(**kwargs)
+            return configured(ChatAnthropic(**kwargs))
         
         if provider == "google":
             kwargs = dict(
@@ -947,7 +1016,7 @@ class LLMFactory:
                 model.reasoning_effort = level
             elif os.environ.get("GEMINI_THINKING_LEVEL"):
                 logger.warning("Thinking level %s unavailable for %s, using provider default", level, ai_model)
-            return model
+            return configured(model)
 
         # Google Vertex AI provider (Gemini models through Google Cloud)
         if provider == "google_vertex":
@@ -978,7 +1047,7 @@ class LLMFactory:
                 kwargs["credentials"] = credentials
             if max_tokens:
                 kwargs["max_tokens"] = max_tokens
-            return ChatGoogleGenerativeAI(**kwargs)
+            return configured(ChatGoogleGenerativeAI(**kwargs))
 
         # OpenAI-compatible custom endpoint (vLLM, Ollama, Cloudflare Workers AI, etc.)
         if provider == "openai_compatible":
@@ -1080,9 +1149,12 @@ class LLMFactory:
                 chat_model = ChatOpenRouter
             elif _is_cloudflare_base_url(base_url):
                 chat_model = ChatCloudflareOpenAI
+            elif ai_model.casefold() == "muse-glimmer-1.5-30b-ninfer-3090":
+                chat_model = ChatMuseGlimmer
+                kwargs["use_responses_api"] = False
             else:
                 chat_model = ChatOpenAI
-            return chat_model(**kwargs)
+            return configured(chat_model(**kwargs))
         
         # Unknown provider - raise error with helpful message
         supported = ", ".join(LLMFactory.get_supported_providers())

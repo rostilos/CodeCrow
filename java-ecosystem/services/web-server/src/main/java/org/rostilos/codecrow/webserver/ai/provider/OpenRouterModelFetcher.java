@@ -88,6 +88,15 @@ public class OpenRouterModelFetcher implements LlmModelFetcher {
                     llmModel.setDisplayName(model.name != null ? model.name : model.id);
                     llmModel.setContextWindow(contextLength);
                     llmModel.setSupportsTools(true);
+                    if (model.reasoning != null && model.reasoning.supportedEfforts != null) {
+                        var levels = org.rostilos.codecrow.core.model.ai.ReasoningPolicy.LEVELS.stream()
+                                .filter(model.reasoning.supportedEfforts::contains)
+                                .filter(level -> !model.reasoning.mandatory || !level.equals("none")).toList();
+                        if (!levels.isEmpty()) llmModel.setReasoningLevels(levels);
+                    } else if (model.supportedParameters != null &&
+                            !model.supportedParameters.contains("reasoning") && !model.supportedParameters.contains("reasoning_effort")) {
+                        llmModel.setReasoningLevels(List.of());
+                    }
                     llmModel.setLastSyncedAt(now);
 
                     // Set pricing if available (convert per-token to per-million)
@@ -209,6 +218,14 @@ public class OpenRouterModelFetcher implements LlmModelFetcher {
         public OpenRouterArchitecture architecture;
         
         public OpenRouterPricing pricing;
+        public Reasoning reasoning;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class Reasoning {
+        @JsonProperty("supported_efforts")
+        public List<String> supportedEfforts;
+        public boolean mandatory;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

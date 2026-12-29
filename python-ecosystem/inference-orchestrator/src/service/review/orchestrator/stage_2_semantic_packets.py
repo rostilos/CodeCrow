@@ -10,6 +10,7 @@ import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from model.dtos import ReviewRequestDto
@@ -18,6 +19,7 @@ from service.review.pr_evidence import PrEvidenceLedger
 from service.review.change_summary import render_change_summary_context
 from service.review.change_context_records import ChangeContextRecord, change_context_records, scoped_change_context
 from service.review.context_compaction import compact_change_context
+from utils.diff_processor import compact_inline_png
 from utils.prompts.prompt_builder import PromptBuilder
 
 
@@ -359,8 +361,10 @@ def _build_stage_2_prompts_impl(
         project_rules=project_rules,
         task_context=task_context,
         task_history_context=task_history_context,
-        pr_change_summary="\n\n".join(part for part in (rendered_change_context, evidence_ledger.full_pr_context) if part),
-        incremental_delta_summary=evidence_ledger.incremental_delta_context,
+        pr_change_summary="\n\n".join(part for part in (
+            rendered_change_context, compact_inline_png(evidence_ledger.full_pr_context)
+        ) if part),
+        incremental_delta_summary=compact_inline_png(evidence_ledger.incremental_delta_context),
     )
     if _estimated_prompt_tokens(complete_prompt) <= token_budget:
         return [_Stage2Prompt(
@@ -506,33 +510,7 @@ def _build_stage_2_prompts_impl(
             )
         )
 
-    packets: List[_Stage2Packet] = []
-    current = _Stage2Packet()
-    for unit in expanded:
-        candidate = current.copy_with(unit)
-        candidate_prompt = _render_stage_2_packet(common_static, candidate)
-        crosses_failure_boundary = (
-            bool(current.units)
-            and current.optional_enrichment_only
-            != unit.optional_enrichment_only
-        )
-        crosses_authority_boundary = (
-            bool(current.units)
-            and _stage_2_packet_priority(current)
-            != _stage_2_unit_priority(unit)
-        )
-        if current.units and (
-            crosses_failure_boundary
-            or crosses_authority_boundary
-            or _estimated_prompt_tokens(candidate_prompt) > packing_token_budget
-        ):
-            packets.append(current)
-            current = _Stage2Packet()
-            current.add(unit)
-        else:
-            current = candidate
-    if current.units:
-        packets.append(current)
+    packets = _pack_rendered_units(expanded, common_static, packing_token_budget)
 
     packets = [
         packet
@@ -570,6 +548,43 @@ def _build_stage_2_prompts_impl(
         len(expanded),
     )
     return prompts
+
+
+def _pack_rendered_units(
+    units: Sequence[_Stage2Unit], static: _Stage2PromptStatic, token_budget: int,
+) -> List[_Stage2Packet]:
+    """Keep failure and authority boundaries, probing graph records in runs."""
+    packets = []
+
+    def boundary(unit):
+        return unit.optional_enrichment_only, _stage_2_unit_priority(unit)
+
+    for (optional, priority), group in groupby(units, key=boundary):
+        records = list(group)
+        start = 0
+        while start < len(records):
+            current = _Stage2Packet()
+            current.add(records[start])
+            start += 1
+            # A graph may contain thousands of small edges. Grow the probe
+            # geometrically and bisect overflow. Only accept measured packets.
+            stop = len(records) + 1
+            step = 1
+            while start + 1 < stop:
+                end = min(start + step, stop - 1)
+                candidate = current.copy_with(records[start])
+                for extra in records[start + 1:end]:
+                    candidate.add(extra)
+                if _estimated_prompt_tokens(_render_stage_2_packet(static, candidate)) > token_budget:
+                    stop = end
+                    step = (stop - start) // 2
+                else:
+                    current = candidate
+                    start = end
+                    if optional and priority == 0:
+                        step = (stop - start) // 2 if stop <= len(records) else step * 2
+            packets.append(current)
+    return packets
 
 
 def _parse_stage_1_findings(value: str) -> List[Dict[str, Any]]:
@@ -977,7 +992,8 @@ def _build_component_units(
         field_name = (
             "delta_parts" if evidence.scope == "delta" else "full_pr_parts"
         )
-        block = f"[{evidence.ref}] {evidence.path}\n{evidence.excerpt}"
+        # Compact before splitting a hunk so a PNG cannot become a standalone shard.
+        block = f"[{evidence.ref}] {evidence.path}\n{compact_inline_png(evidence.excerpt)}"
         review_hunk_ids = (
             frozenset({evidence.hunk_id})
             if evidence.scope == (
@@ -1257,6 +1273,10 @@ def _expand_oversized_unit(
     static: _Stage2PromptStatic,
     token_budget: int,
 ) -> List[_Stage2Unit]:
+    # A single graph record has no splittable fields. Its final packet still
+    # receives the normal size check and indivisible-record diagnostic.
+    if unit.optional_enrichment_only and len(unit.change_records) == 1 and not unit.children:
+        return [unit]
     probe = _Stage2Packet()
     probe.add(unit)
     if _estimated_prompt_tokens(_render_stage_2_packet(static, probe)) <= token_budget:

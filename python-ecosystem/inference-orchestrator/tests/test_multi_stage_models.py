@@ -88,6 +88,34 @@ def test_stage_1_keyed_review_requires_actual_analysis_content():
         FileReviewBatchOutput.model_validate({'reviews': {'a.py': None}})
 
 
+def test_stage_1_repairs_whitespace_only_for_requested_paths():
+    path = '.devcontainer/Dockerfile'
+    model = FileReviewBatchOutput.for_paths([path, 'README.md'])
+    result = model.model_validate({'reviews': {
+        f' {path}': _file_review(file=path).model_dump(),
+        'README.md': _file_review(file='README.md').model_dump(),
+    }})
+    assert [review.file for review in result.reviews] == [path, 'README.md']
+    with pytest.raises(ValidationError, match='Duplicate review file'):
+        model.model_validate({'reviews': {
+            path: _file_review(file=path).model_dump(),
+            f' {path}': _file_review(file=path).model_dump(),
+        }})
+    with pytest.raises(ValidationError, match='match its path key'):
+        model.model_validate({'reviews': {
+            f' {path}': _file_review(file='README.md').model_dump(),
+        }})
+
+
+def test_stage_1_keeps_exact_paths_with_leading_whitespace():
+    paths = ['a.py', ' a.py']
+    model = FileReviewBatchOutput.for_paths(paths)
+    result = model.model_validate({'reviews': {
+        path: _file_review(file=path).model_dump() for path in paths
+    }})
+    assert [review.file for review in result.reviews] == paths
+
+
 def test_stage_1_missing_and_null_confidence_use_neutral_default():
     base = {
         "file": "src/example.py",

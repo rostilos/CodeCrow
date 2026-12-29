@@ -63,16 +63,25 @@ class _SchemaPreservingLangChainAdapter(LangChainAdapter):
         return tool
 
 
+def _reasoning_task(metadata: Mapping[str, Any]) -> str | None:
+    if metadata.get("flow") == "command":
+        return "command"
+    return {
+        "branch_analysis": "branch", "stage_1": "exploration", "qa_documentation": "qa",
+        "stage_1_verification": "verification", "stage_3_verification": "final_verification",
+    }.get(metadata.get("stage"))
+
+
 def _model_request_settings(
         llm: Any,
         *,
         reasoning_effort: ReasoningEffort | None,
+        task: str | None = None,
         max_output_tokens: int | None,
 ) -> dict[str, Any]:
     """Resolve semantic agent controls to provider-native request settings."""
     settings: dict[str, Any] = {}
-    if reasoning_effort is not None:
-        settings.update(reasoning_request_kwargs(llm, reasoning_effort))
+    settings.update(reasoning_request_kwargs(llm, reasoning_effort, task=task))
     bounded_limit = bounded_output_token_limit(llm, max_output_tokens)
     settings.update(output_token_request_kwargs(llm, bounded_limit))
     return settings
@@ -237,6 +246,7 @@ class AgentExecutionService(Generic[AgentOutputT]):
             invocation_kwargs=_model_request_settings(
                 self._llm,
                 reasoning_effort=reasoning_effort,
+                task=_reasoning_task({"stage": usage_stage}),
                 max_output_tokens=max_output_tokens,
             ),
         )
@@ -442,6 +452,7 @@ class AgentExecutionService(Generic[AgentOutputT]):
                 model_request_settings=_model_request_settings(
                     self._llm,
                     reasoning_effort=request.reasoning_effort,
+                    task=_reasoning_task(metadata),
                     max_output_tokens=request.max_output_tokens,
                 ),
                 memory_enabled=False,
@@ -497,6 +508,7 @@ class AgentExecutionService(Generic[AgentOutputT]):
             request.output_schema,
             effort=request.reasoning_effort or ReasoningEffort.LOW,
             label="agent-no-tool-structured",
+            task=_reasoning_task(request.metadata),
             max_tokens=bounded_output_token_limit(
                 self._llm,
                 request.max_output_tokens,

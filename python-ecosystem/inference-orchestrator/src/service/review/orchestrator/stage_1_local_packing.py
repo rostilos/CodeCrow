@@ -54,6 +54,7 @@ class Stage1PreparedContext:
     current_source_batch_char_budget: Optional[int] = None
     change_context: Optional[Dict[str, Any]] = None
     change_records: tuple = ()
+    structural_agent_mode: bool = False
     relation_briefings: dict = field(default_factory=dict)
     briefing_locks: dict = field(default_factory=dict)
 
@@ -1109,6 +1110,25 @@ def _joint_stage1_units_for_item(
         is_incremental,
     )
     base_prompt_tokens = runtime.material_prompt_tokens(base_material)
+    # A file's scan records can exceed the target even with an empty diff.
+    # Stage 2 owns the complete record set. Keep Stage 1 source shardable.
+    marker_reserve = 256
+    minimum_evidence = 256
+    if base_prompt_tokens + marker_reserve + minimum_evidence > token_budget and prepared_context.change_context:
+        logger.warning(
+            "Stage 1 omitting optional PR change context for %s to fit source evidence "
+            "(scaffold_tokens=%d target_tokens=%d)", path, base_prompt_tokens, token_budget,
+        )
+        item = {**item, "_omit_change_context": True}
+        full_prompt_tokens = _batch_prompt_tokens(
+            runtime, request, [item], prepared_context, is_incremental,
+        )
+        if full_prompt_tokens <= token_budget:
+            return [_ensure_stage1_review_unit(item, prepared_context)]
+        base_prompt_tokens = _batch_prompt_tokens(
+            runtime, request, [_stage1_item_with_overrides(item, empty_overrides)],
+            prepared_context, is_incremental,
+        )
     if base_prompt_tokens >= token_budget:
         logger.warning(
             "Stage 1 fixed prompt scaffold is indivisible above the input "
@@ -1170,9 +1190,9 @@ def _joint_stage1_units_for_item(
     available_tokens = (
         token_budget
         - repeated_prompt_tokens
-        - 256
+        - marker_reserve
     )
-    if available_tokens < 256:
+    if available_tokens < minimum_evidence:
         logger.warning(
             "Stage 1 fixed/repeated scaffold leaves no useful semantic packing "
             "window; preserving one complete prompt: path=%s available_tokens=%d "

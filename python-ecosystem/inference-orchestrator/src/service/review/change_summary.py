@@ -18,9 +18,10 @@ from service.review.execution_scheduler import invoke_review_model, optional_wor
 from service.runtime_capacity import review_call_concurrency
 from service.review.orchestrator.json_utils import parse_llm_response, resolve_structured_output, supports_structured_output
 from service.review.orchestrator.structured_output import invoke_structured_output
-from utils.diff_processor import ProcessedDiff, process_complete_diff
+from utils.diff_processor import ProcessedDiff, compact_inline_png, process_complete_diff
 from utils.llm_response import extract_llm_response_text
 from service.review.change_graph import ChangeGraph, graph_prompt_context, graph_symbol_context
+from service.review.change_context_records import change_context_records, focused_change_context
 from service.review.context_compaction import compact_change_context
 
 logger = logging.getLogger(__name__)
@@ -330,8 +331,8 @@ def _scan_records(diff: ProcessedDiff | None, paths: list[str], chunk_chars: int
                 scanStatus='scanned', descriptionSource='deterministic_metadata')
             continue
         text = item.content or "(No textual diff available.)"
-        # Split exceptionally long source lines too, retaining exact bytes and
-        # offsets. Every piece is scanned; there is no batch-count cutoff.
+        text = compact_inline_png(text)
+        # Split exceptionally long source lines too. Every piece is scanned.
         pieces = [text[start:start + chunk_chars] for start in range(0, len(text), chunk_chars)]
         records.extend({"path": item.path, "part": i + 1, "parts": len(pieces),
                         "diff": piece} for i, piece in enumerate(pieces))
@@ -403,6 +404,15 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
             break
         batch_paths = {record['path'] for record in batch}
         output_model = _batch_output_model(record['path'] for record in batch)
+        lockfile_guidance = ""
+        if request.aiModel == "muse-glimmer-1.5-30b-nvfp4" and any(
+            path.endswith((".lock", "-lock.yaml", "-lock.json")) for path in batch_paths
+        ):
+            lockfile_guidance = (
+                "Group repetitive lockfile entries by dependency change. Preserve direct version, source, "
+                "integrity, resolution and behavior changes. Avoid listing every transitive package. "
+                "Use compact JSON and close all required fields.\n"
+            )
         try:
             async with asyncio.timeout(min(batch_budget, remaining)):
                 await graph.collect(record['path'] for record in batch)
@@ -441,7 +451,8 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
                         "and path patterns exact, including wildcards. Describe generated artifacts and directory operations "
                         "(including whether contents are copied) in the source file description; link producer/consumer files only "
                         "when evidenced. Never use prose labels as paths or invent concrete targets for patterns.\n"
-                        "Return JSON matching this schema:\n"
+                        + lockfile_guidance
+                        + "Return JSON matching this schema:\n"
                         + json.dumps(output_model.model_json_schema(), separators=(',', ':'))
                         + "\nPR title: " + (request.prTitle or "")
                         + "\nPrevious cumulative output:\n" + previous
@@ -453,19 +464,40 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
                 previous = compact_change_context(dict(summary=state.summary,
                     changeAreas=[dict(title=area.title, paths=area.paths) for area in state.changeAreas],
                     relationships=[edge.model_dump() for edge in state.relationships]))
-                graph_text = compact_change_context(graph_prompt_context(graph_context))
+                graph_map = graph_prompt_context(graph_context)
+                graph_text = compact_change_context(graph_map)
                 prompt = render_prompt(previous, graph_text)
+                # Keep the current diff and the saved ledger intact. Only project
+                # optional history when it would prevent this batch from running.
+                scope = "full"
+                if len(prompt.encode("utf-8")) > token_target * 2:
+                    scope = "batch_graph"
+                    context = {"graph": graph_map}
+                    focused = focused_change_context(context, batch_paths, change_context_records(context))
+                    graph_text = compact_change_context(focused["graph"])
+                    prompt = render_prompt(previous, graph_text)
+                if len(prompt.encode("utf-8")) > token_target * 2:
+                    scope = "no_graph"
+                    graph_text = '{"scope":"Graph omitted for space. Missing edges are not negative evidence."}'
+                    prompt = render_prompt(previous, graph_text)
+                if len(prompt.encode("utf-8")) > token_target * 2:
+                    scope = "overview"
+                    previous = compact_change_context(dict(summary=state.summary, contextScope="Only the overview fits."))
+                    prompt = render_prompt(previous, graph_text)
+                if scope != "full":
+                    logger.warning("PR change scan batch %d/%d reduced optional prompt context to %s",
+                                   number, len(batches), scope)
                 if len(prompt.encode("utf-8")) > token_target * 2:
                     raise ValueError("current diff part exceeds model input budget")
                 if supports_structured_output(llm):
                     invocation = await invoke_structured_output(
-                        llm, prompt, output_model, effort=ReasoningEffort.LOW,
+                        llm, prompt, output_model, task="planning", effort=ReasoningEffort.LOW,
                         label="stage-0-change-scan",
                         max_tokens=review_output_token_limit(llm),
                     )
                     result = await resolve_structured_output(invocation, CumulativeChanges, llm)
                 else:
-                    response = await invoke_review_model("stage_0_change_scan", llm.ainvoke, prompt, **reasoning_request_kwargs(llm, ReasoningEffort.LOW),
+                    response = await invoke_review_model("stage_0_change_scan", llm.ainvoke, prompt, **reasoning_request_kwargs(llm, ReasoningEffort.LOW, task="planning"),
                                                 **output_token_request_kwargs(llm, review_output_token_limit(llm)))
                     result = await parse_llm_response(
                         extract_llm_response_text(response), output_model, llm, max_provider_repairs=0,
@@ -624,7 +656,7 @@ async def _scan_pr_changes(llm, request: ReviewRequestDto, processed_diff=None, 
                 if record["path"] in nodes:
                     item["summary"] = nodes[record["path"]].summary
             scan_receipts.append(dict(batch=number, paths=sorted(batch_paths),
-                promptContextBytes=len((previous + graph_text).encode('utf-8')),
+                promptContextBytes=len((previous + graph_text).encode('utf-8')), promptContextScope=scope,
                 describedPaths=sorted(node.path for node in result.files if node.path in batch_paths),
                 hostGroupedPaths=host_grouped_paths,
                 retainedAreas=len(state.changeAreas), retainedChangeDetails=sum(len(a.changes) for a in state.changeAreas),
