@@ -323,6 +323,13 @@ public class PrIssueTrackingService {
             String filePath
     ) implements Trackable {
 
+        TrackableIssue {
+            // A category and the no_hash placeholder cannot identify an untitled finding.
+            if (issue.getTitle() == null || issue.getTitle().isBlank()) {
+                fingerprint = AnchoredIssueIdentity.forFingerprint(issue, fingerprint);
+            }
+        }
+
         @Override public String getIssueFingerprint() { return fingerprint; }
         @Override public Integer getLine() { return line; }
         @Override public String getLineHash() { return lineHash; }

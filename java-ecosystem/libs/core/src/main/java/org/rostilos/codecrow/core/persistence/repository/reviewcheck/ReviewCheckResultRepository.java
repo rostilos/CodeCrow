@@ -9,6 +9,14 @@ import org.springframework.data.repository.query.Param;
 import java.util.List;
 
 public interface ReviewCheckResultRepository extends JpaRepository<ReviewCheckResult, Long> {
+    @Query("""
+            SELECT f.resolved, f.severity, f.issueCategory, COUNT(f)
+            FROM ReviewCheckFinding f
+            WHERE f.result.analysis.project.id = :projectId AND f.result.analysis.id = :analysisId
+            GROUP BY f.resolved, f.severity, f.issueCategory
+            """)
+    List<Object[]> countFindings(@Param("projectId") Long projectId, @Param("analysisId") Long analysisId);
+
     @EntityGraph(attributePaths = "findings")
     List<ReviewCheckResult> findByAnalysis_Project_IdAndAnalysis_IdOrderByCheckId(Long projectId, Long analysisId);
 

@@ -69,6 +69,36 @@ class PrIssueTrackingServiceTest {
         assertThat(current.getResolvedCount()).isEqualTo(1);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @org.junit.jupiter.params.provider.ValueSource(strings = "same-source-line")
+    void movedUntitledFindingNeedsSourceEvidenceToInheritAResolution(String lineHash) throws Exception {
+        var previous = analysis(10L, 42L, 1, "old");
+        var current = analysis(11L, 42L, 2, "new");
+        for (var review : List.of(previous, current)) {
+            var finding = new CodeAnalysisIssue();
+            setId(finding, review == previous ? 100L : 101L);
+            finding.setFilePath("src/App.txt");
+            finding.setLineNumber(review == previous ? 10 : 120);
+            finding.setReason("The update path does not verify the current workspace.");
+            finding.setIssueCategory(IssueCategory.BUG_RISK);
+            finding.setSeverity(IssueSeverity.HIGH);
+            finding.setLineHash(lineHash);
+            finding.setIssueFingerprint(IssueFingerprint.compute(IssueCategory.BUG_RISK, lineHash, null));
+            finding.setResolved(review == previous);
+            review.addIssue(finding);
+        }
+
+        var result = service.trackPrIteration(current, previous, Map.of());
+
+        boolean sameSource = lineHash != null;
+        assertThat(result.matchedCount()).isEqualTo(sameSource ? 1 : 0);
+        assertThat(current.getTotalIssues()).isEqualTo(sameSource ? 0 : 1);
+        var latest = current.getIssues().get(0);
+        assertThat(latest.getTrackedFromIssueId()).isEqualTo(sameSource ? 100L : null);
+        assertThat(latest.isResolved()).isEqualTo(sameSource);
+    }
+
     @Test
     void omittedPreviousIssue_shouldStayUnresolvedWhenAnchorStillExists() throws Exception {
         String previousContent = "class App {\n  riskyCall();\n}\n";

@@ -112,12 +112,9 @@ public final class PrIssueHistory {
             String reason = AnchoredIssueIdentity.normalizeNarrative(issue.getReason());
             String title = AnchoredIssueIdentity.normalizeNarrative(issue.getTitle());
             int line = issue.getLineNumber() == null ? 0 : issue.getLineNumber();
-            // Legacy PRs tracked detailed untitled findings across moves and short findings by line bucket.
-            if (title.isEmpty() && reason.length() >= AnchoredIssueIdentity.DETAILED_REASON_LENGTH) {
-                keys.add(prefix + "untitled:" + path + "\0" + reason);
-            } else if (reason.length() < AnchoredIssueIdentity.DETAILED_REASON_LENGTH
-                    && !reason.isBlank() && !reason.equals("no reason provided")
-                    && (title.isEmpty() || line > 1)) {
+            // Detailed untitled findings already have a line key. Text alone cannot establish a move.
+            if (line > 1 && reason.length() < AnchoredIssueIdentity.DETAILED_REASON_LENGTH
+                    && !reason.isBlank() && !reason.equals("no reason provided")) {
                 keys.add(prefix + "legacy:" + path + "\0" + line / 3 + ":" + issue.getSeverity()
                         + ":" + title + "\0" + reason);
             }

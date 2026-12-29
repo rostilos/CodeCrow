@@ -66,13 +66,43 @@ public interface CodeAnalysisIssueRepository extends JpaRepository<CodeAnalysisI
 
     void deleteByAnalysisId(Long analysisId);
 
-    @org.springframework.data.jpa.repository.EntityGraph(attributePaths = {
-            "analysis",
-            "analysis.project",
-            "analysis.project.workspace"
-    })
-    @Query("SELECT cai FROM CodeAnalysisIssue cai WHERE cai.id = :id")
-    java.util.Optional<CodeAnalysisIssue> findByIdWithAnalysis(@Param("id") Long id);
+    interface IssueRow {
+        CodeAnalysisIssue getIssue();
+        Long getAnalysisId();
+        String getBranchName();
+        Long getPrNumber();
+        String getCommitHash();
+    }
+
+    String ISSUE_SELECT = """
+            SELECT i AS issue, a.id AS analysisId, a.branchName AS branchName,
+                   a.prNumber AS prNumber, a.commitHash AS commitHash
+            FROM CodeAnalysisIssue i JOIN i.analysis a WHERE a.project.id = :projectId
+            """;
+
+    @Query(ISSUE_SELECT + " AND i.id = :id")
+    java.util.Optional<IssueRow> findIssueRow(Long projectId, Long id);
+
+    @Query(ISSUE_SELECT + """
+              AND ((:pr IS NOT NULL AND a.prNumber = :pr AND a.prVersion = :version)
+                OR (:pr IS NULL AND a.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL
+                    AND (:branch IS NULL OR a.branchName = :branch)))
+              AND (:severity IS NULL OR i.severity = :severity)
+              AND (:category IS NULL OR CAST(i.issueCategory AS String) = :category)
+            ORDER BY a.createdAt DESC, a.id DESC, i.id
+            """)
+    List<IssueRow> findIssueRows(Long projectId, String branch, Long pr, int version,
+                                IssueSeverity severity, String category);
+
+    @Query("SELECT i FROM CodeAnalysisIssue i WHERE i.analysis.project.id = :projectId AND i.id IN :ids ORDER BY i.id")
+    List<CodeAnalysisIssue> findForStatusUpdate(@Param("projectId") Long projectId, @Param("ids") List<Long> ids);
+
+    @Query("""
+            SELECT i.resolved, i.severity, i.issueCategory, COUNT(i)
+            FROM CodeAnalysisIssue i WHERE i.analysis.project.id = :projectId AND i.analysis.id = :analysisId
+            GROUP BY i.resolved, i.severity, i.issueCategory
+            """)
+    List<Object[]> countForAnalysis(@Param("projectId") Long projectId, @Param("analysisId") Long analysisId);
 
     /**
      * Find all issues for a specific file across ALL analyses on the given branch.

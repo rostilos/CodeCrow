@@ -21,6 +21,9 @@ public interface BranchRepository extends JpaRepository<Branch, Long> {
 
     List<Branch> findByProjectId(Long projectId);
 
+    @Query("SELECT b.branchName FROM Branch b WHERE b.project.id = :projectId AND (b.totalIssues > 0 OR b.issues IS NOT EMPTY)")
+    List<String> findAnalyzedBranchNames(Long projectId);
+
     @Query(value = """
             SELECT name FROM (
                 SELECT branch_name AS name FROM branch WHERE project_id = :projectId

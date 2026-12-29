@@ -148,14 +148,44 @@ class PrIssueHistoryTest {
     }
 
     @Test
-    void legacyUntitledFindingIsNotReopenedByAChangedLineOrAnEmptyReview() {
+    void untitledFindingsAtDifferentLocationsCannotShareAManualResolutionByReasonAlone() {
         String reason = "The update path does not verify the current workspace.";
+        var old = issue(1, 10, 42, 1, reason);
+        old.setLineNumber(10);
+        old.setTitle(null);
+        old.setResolved(true);
+        old.setResolvedBy("manual");
+        old.setResolvedDescription("Accepted for the first call");
+        var current = issue(2, 10, 42, 2, reason);
+        current.setLineNumber(120);
+        current.setTitle("  ");
+
+        PrIssueHistory.reconcile(current.getAnalysis(), List.of(old));
+
+        assertThat(current.isResolved()).isFalse();
+        assertThat(current.getManualStatusResolved()).isNull();
+        assertThat(current.getResolvedDescription()).isNull();
+        assertThat(current.getTrackedFromIssueId()).isNull();
+        assertThat(PrIssueHistory.summarize(List.of(current, old))).hasSize(2);
+        assertThat(old.isResolved()).isTrue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "Missing workspace check", "The update path does not verify the current workspace."})
+    void untitledHistoryRequiresAMeaningfulLocationOrExplicitTracking(String reason) {
         var old = issue(1, 10, 42, 1, reason);
         old.setTitle(null);
         old.setResolved(true);
         var newest = issue(3, 10, 42, 22, reason);
         newest.setTitle(null);
+        assertThat(PrIssueHistory.summarize(List.of(newest, old))).hasSize(1);
+        newest.setLineNumber(1);
+        old.setLineNumber(1);
+        assertThat(PrIssueHistory.summarize(List.of(newest, old))).hasSize(2);
+        old.setLineNumber(10);
         newest.setLineNumber(120);
+        newest.setTrackedFromIssueId(old.getId());
         PrIssueHistory.reconcile(newest.getAnalysis(), List.of(newest, old));
         assertThat(newest.isResolved()).isTrue();
         assertThat(newest.getTrackedFromIssueId()).isEqualTo(1L);

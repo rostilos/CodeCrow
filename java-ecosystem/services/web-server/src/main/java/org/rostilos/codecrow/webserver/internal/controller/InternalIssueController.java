@@ -1,16 +1,13 @@
 package org.rostilos.codecrow.webserver.internal.controller;
 
 import org.rostilos.codecrow.core.dto.analysis.issue.IssueDTO;
-import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.webserver.analysis.service.AnalysisService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * Internal API for service-to-service communication.
@@ -52,26 +49,7 @@ public class InternalIssueController {
     ) {
         log.debug("Internal API: Fetching issue {} for project {}", issueId, projectId);
         
-        Optional<CodeAnalysisIssue> optionalIssue = analysisService.findIssueById(issueId);
-
-        if (optionalIssue.isEmpty()) {
-            log.debug("Issue {} not found", issueId);
-            return ResponseEntity.notFound().build();
-        }
-        
-        CodeAnalysisIssue issue = optionalIssue.get();
-        
-        // SECURITY: Verify issue belongs to the requested project
-        // This prevents access to issues from other projects even if ID is guessed
-        if (issue.getAnalysis() == null || 
-            issue.getAnalysis().getProject() == null ||
-            !issue.getAnalysis().getProject().getId().equals(projectId)) {
-            log.warn("Security: Issue {} does not belong to project {} - access denied", issueId, projectId);
-            return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body("{\"error\": \"Issue does not belong to the specified project\"}");
-        }
-        
-        return ResponseEntity.ok(IssueDTO.fromEntity(issue));
+        return ResponseEntity.of(analysisService.findIssueById(projectId, issueId));
     }
 
     /**
@@ -90,14 +68,6 @@ public class InternalIssueController {
         log.debug("Internal API: Searching issues for project {} with severity={}, category={}", 
                 projectId, severity, category);
 
-        List<CodeAnalysisIssue> issues = analysisService.findIssues(
-                projectId, branch, pullRequestId, severity, category, 0
-        );
-        
-        List<IssueDTO> issueDTOs = issues.stream()
-                .map(IssueDTO::fromEntity)
-                .toList();
-
-        return ResponseEntity.ok(issueDTOs);
+        return ResponseEntity.ok(analysisService.findIssues(projectId, branch, pullRequestId, severity, category, 0));
     }
 }

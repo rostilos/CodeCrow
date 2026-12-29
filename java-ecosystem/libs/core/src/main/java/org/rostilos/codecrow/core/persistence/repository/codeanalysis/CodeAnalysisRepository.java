@@ -2,6 +2,8 @@ package org.rostilos.codecrow.core.persistence.repository.codeanalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.AnalysisType;
 import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
+import org.rostilos.codecrow.core.model.codeanalysis.AnalysisResult;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -15,6 +17,29 @@ import java.util.Optional;
 
 @Repository
 public interface CodeAnalysisRepository extends JpaRepository<CodeAnalysis, Long> {
+    interface StatusRow {
+        Long getId();
+        AnalysisStatus getStatus();
+        AnalysisResult getAnalysisResult();
+    }
+
+    // Serialize concurrent edits of the same report before counting. Keep large review payloads in the DB.
+    @Query(value = """
+            SELECT id, status, analysis_result AS "analysisResult" FROM code_analysis
+            WHERE project_id = :projectId AND id IN (:ids) ORDER BY id FOR UPDATE
+            """, nativeQuery = true)
+    List<StatusRow> lockForStatusUpdate(@Param("projectId") Long projectId, @Param("ids") List<Long> ids);
+
+    @Modifying
+    @Query("""
+            UPDATE CodeAnalysis a SET a.totalIssues = :total, a.highSeverityCount = :high,
+              a.mediumSeverityCount = :medium, a.lowSeverityCount = :low, a.infoSeverityCount = :info,
+              a.resolvedCount = :resolved, a.analysisResult = :result, a.updatedAt = :now
+            WHERE a.id = :id AND a.project.id = :projectId
+            """)
+    void updateIssueCounts(Long projectId, Long id, int total, int high, int medium, int low,
+                           int info, int resolved, AnalysisResult result, OffsetDateTime now);
+
     interface LatestAnalysis {
         Long getProjectId();
         OffsetDateTime getLastAnalysisAt();
@@ -154,7 +179,20 @@ public interface CodeAnalysisRepository extends JpaRepository<CodeAnalysis, Long
                                         @Param("status") AnalysisStatus status,
                                         Pageable pageable);
 
-    List<CodeAnalysis> findByProjectIdAndPrNumberOrderByPrVersionDescIdDesc(Long projectId, Long prNumber);
+    interface PrVersion {
+        Integer getPrVersion();
+        AnalysisStatus getStatus();
+    }
+
+    interface IssueReport {
+        String getComment();
+        String getCommitHash();
+        AnalysisStatus getStatus();
+    }
+
+    List<PrVersion> findVersionsByProjectIdAndPrNumberOrderByPrVersionDescIdDesc(Long projectId, Long prNumber);
+
+    Optional<IssueReport> findReportByProjectIdAndPrNumberAndPrVersion(Long projectId, Long prNumber, int prVersion);
 
     @org.springframework.transaction.annotation.Transactional(readOnly = true)
     default Optional<CodeAnalysis> findLatestByProjectId(Long projectId) {
@@ -355,32 +393,6 @@ public interface CodeAnalysisRepository extends JpaRepository<CodeAnalysis, Long
             @Param("analysisType") AnalysisType analysisType);
 
     // ── Batch / optimized queries (no eager loading of issues) ─────────
-
-    /**
-     * Fetch the latest-version analysis for EACH PR in a project — one row per PR number.
-     * Used by the PR list endpoints to avoid N+1 queries.
-     * No EntityGraph → issues/project relations are NOT eagerly loaded.
-     */
-    @Query("SELECT a FROM CodeAnalysis a WHERE a.project.id = :projectId " +
-            "AND a.prNumber IS NOT NULL " +
-            "AND a.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL " +
-            "AND a.prVersion = (SELECT MAX(b.prVersion) FROM CodeAnalysis b " +
-            "WHERE b.project.id = :projectId AND b.prNumber = a.prNumber " +
-            "AND b.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL)")
-    List<CodeAnalysis> findLatestAnalysisPerPrNumber(@Param("projectId") Long projectId);
-
-    /**
-     * Same as above but limited to a specific set of PR numbers (for paginated PR lists).
-     */
-    @Query("SELECT a FROM CodeAnalysis a WHERE a.project.id = :projectId " +
-            "AND a.prNumber IN :prNumbers " +
-            "AND a.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL " +
-            "AND a.prVersion = (SELECT MAX(b.prVersion) FROM CodeAnalysis b " +
-            "WHERE b.project.id = :projectId AND b.prNumber = a.prNumber " +
-            "AND b.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL)")
-    List<CodeAnalysis> findLatestAnalysisForPrNumbers(
-            @Param("projectId") Long projectId,
-            @Param("prNumbers") List<Long> prNumbers);
 
     /**
      * Paginated analysis history — lightweight, no issues eager-loaded.

@@ -1,6 +1,7 @@
 package org.rostilos.codecrow.core.model.branch;
 
 import jakarta.persistence.*;
+import org.rostilos.codecrow.core.model.codeanalysis.IssueCounts;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.model.project.Project;
 
@@ -101,6 +102,15 @@ public class Branch {
     @PreUpdate
     public void onUpdate() {
         this.updatedAt = OffsetDateTime.now();
+    }
+
+    public void updateIssueCounts(IssueCounts counts) {
+        totalIssues = counts.open();
+        highSeverityCount = counts.bySeverity(IssueSeverity.HIGH);
+        mediumSeverityCount = counts.bySeverity(IssueSeverity.MEDIUM);
+        lowSeverityCount = counts.bySeverity(IssueSeverity.LOW);
+        infoSeverityCount = counts.bySeverity(IssueSeverity.INFO);
+        resolvedCount = counts.resolved();
     }
 
     public void updateIssueCounts() {

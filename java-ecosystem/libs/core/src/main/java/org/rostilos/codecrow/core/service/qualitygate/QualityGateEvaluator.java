@@ -1,24 +1,25 @@
 package org.rostilos.codecrow.core.service.qualitygate;
 
 import org.rostilos.codecrow.core.model.codeanalysis.AnalysisResult;
+import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueCategory;
+import org.rostilos.codecrow.core.model.codeanalysis.IssueCounts;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.model.qualitygate.ConditionResult;
 import org.rostilos.codecrow.core.model.qualitygate.QualityGate;
 import org.rostilos.codecrow.core.model.qualitygate.QualityGateCondition;
-import org.rostilos.codecrow.core.model.qualitygate.QualityGateMetric;
 import org.rostilos.codecrow.core.model.qualitygate.QualityGateResult;
 import org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository;
 import org.rostilos.codecrow.core.service.AnalysisStatusEvaluator;
-import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.ToIntFunction;
 
 /**
  * Evaluates code analysis results against a Quality Gate's conditions.
@@ -83,8 +84,30 @@ public class QualityGateEvaluator implements AnalysisStatusEvaluator {
             return QualityGateResult.skipped();
         }
 
-        var checkFindings = reviewChecks.findForAnalysis(analysis).stream()
-                .flatMap(result -> result.getFindings().stream()).toList();
+        var checks = new IssueCounts();
+        reviewChecks.findForAnalysis(analysis).forEach(result -> result.getFindings().forEach(f ->
+                checks.add(f.isResolved(), f.getSeverity(), f.getIssueCategory(), 1)));
+        return evaluateConditions(qualityGate, condition -> getMetricValue(analysis, condition), checks);
+    }
+
+    /** Re-evaluate saved issues without materializing the report or review-check bodies. */
+    public QualityGateResult evaluateCounts(Long projectId, Long analysisId, AnalysisStatus status,
+                                            QualityGate gate, IssueCounts issues) {
+        if (status == AnalysisStatus.PARTIAL || gate == null || !gate.isActive()) return QualityGateResult.skipped();
+        return evaluateConditions(gate, condition -> getMetricValue(issues, condition),
+                reviewChecks.countFindings(projectId, analysisId));
+    }
+
+    private int getMetricValue(IssueCounts counts, QualityGateCondition condition) {
+        return switch (condition.getMetric()) {
+            case NEW_ISSUES -> counts.open();
+            case ISSUES_BY_SEVERITY -> counts.bySeverity(condition.getSeverity());
+            case ISSUES_BY_CATEGORY -> counts.byCategory(condition.getCategory());
+        };
+    }
+
+    private QualityGateResult evaluateConditions(QualityGate qualityGate,
+            ToIntFunction<QualityGateCondition> issueMetric, IssueCounts checks) {
         List<ConditionResult> conditionResults = new ArrayList<>();
         boolean overallPass = true;
 
@@ -93,15 +116,7 @@ public class QualityGateEvaluator implements AnalysisStatusEvaluator {
                 continue;
             }
 
-            int actualValue = getMetricValue(analysis, condition) + (int) checkFindings.stream().filter(finding -> {
-                if (condition.getMetric() == QualityGateMetric.ISSUES_BY_SEVERITY && condition.getSeverity() == IssueSeverity.RESOLVED) return finding.isResolved();
-                if (finding.isResolved()) return false;
-                return switch (condition.getMetric()) {
-                    case NEW_ISSUES -> true;
-                    case ISSUES_BY_SEVERITY -> condition.getSeverity() == null || finding.getSeverity() == condition.getSeverity();
-                    case ISSUES_BY_CATEGORY -> condition.getCategory() == null || finding.getIssueCategory() == condition.getCategory();
-                };
-            }).count();
+            int actualValue = issueMetric.applyAsInt(condition) + getMetricValue(checks, condition);
             boolean conditionFails = condition.fails(actualValue);
             
             if (conditionFails) {
