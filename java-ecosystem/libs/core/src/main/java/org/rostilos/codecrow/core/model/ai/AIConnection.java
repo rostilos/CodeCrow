@@ -1,5 +1,8 @@
 package org.rostilos.codecrow.core.model.ai;
 
+import java.util.Map;
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import java.time.OffsetDateTime;
 
 import com.fasterxml.jackson.annotation.JsonBackReference;
@@ -117,4 +120,11 @@ public class AIConnection {
     public OffsetDateTime getUpdatedAt() {
         return updatedAt;
     }
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "reasoning_effort", columnDefinition = "jsonb")
+    private Map<String, String> reasoningEffort;
+
+    public Map<String, String> getReasoningEffort() { return reasoningEffort; }
+    public void setReasoningEffort(Map<String, String> value) { reasoningEffort = value; }
 }

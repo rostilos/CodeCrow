@@ -197,6 +197,7 @@ async def parse_llm_response(
                 llm,
                 retry_prompt,
                 model_class,
+                task="repair",
                 effort=ReasoningEffort.NONE,
                 label=f"json-repair-{model_class.__name__}",
             )
@@ -299,7 +300,7 @@ async def repair_json_with_llm(
     )
     response = await invoke_review_model("json_utils", llm.ainvoke,
         prompt,
-        **reasoning_request_kwargs(llm, ReasoningEffort.NONE),
+        **reasoning_request_kwargs(llm, ReasoningEffort.NONE, task="repair"),
     )
     return extract_llm_response_text(response)
 

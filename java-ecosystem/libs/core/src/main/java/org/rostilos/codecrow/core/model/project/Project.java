@@ -1,5 +1,6 @@
 package org.rostilos.codecrow.core.model.project;
 
+import java.util.Map;
 import java.time.OffsetDateTime;
 
 import com.fasterxml.jackson.annotation.JsonBackReference;
@@ -271,4 +272,11 @@ public class Project {
     public void setBranchAnalysisEnabled(boolean branchAnalysisEnabled) {
         this.branchAnalysisEnabled = branchAnalysisEnabled;
     }
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "reasoning_effort", columnDefinition = "jsonb")
+    private Map<String, String> reasoningEffort;
+
+    public Map<String, String> getReasoningEffort() { return reasoningEffort; }
+    public void setReasoningEffort(Map<String, String> value) { reasoningEffort = value; }
 }

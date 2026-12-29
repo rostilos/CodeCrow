@@ -24,6 +24,7 @@ import org.rostilos.codecrow.security.annotations.IsWorkspaceMember;
 import org.rostilos.codecrow.webserver.analysis.dto.request.IssueStatusUpdateRequest;
 import org.rostilos.codecrow.webserver.analysis.dto.response.IssueStatusUpdateResponse;
 import org.rostilos.codecrow.webserver.analysis.dto.response.QaDocDocumentResponse;
+import org.rostilos.codecrow.webserver.analysis.service.PrChangeGraphService;
 import org.rostilos.codecrow.webserver.project.service.ProjectService;
 import org.rostilos.codecrow.webserver.workspace.service.WorkspaceService;
 import org.rostilos.codecrow.core.model.project.Project;
@@ -62,13 +63,15 @@ public class PullRequestController {
     private final CodeAnalysisRepository codeAnalysisRepository;
     private final ReconcileTaskRepository reconcileTaskRepository;
     private final QaDocDocumentService qaDocDocumentService;
+    private final PrChangeGraphService changeGraphs;
 
     public PullRequestController(PullRequestRepository pullRequestRepository, ProjectService projectService,
                                  WorkspaceService workspaceService, BranchRepository branchRepository,
                                  BranchIssueRepository branchIssueRepository,
                                  CodeAnalysisRepository codeAnalysisRepository,
                                  ReconcileTaskRepository reconcileTaskRepository,
-                                 QaDocDocumentService qaDocDocumentService) {
+                                 QaDocDocumentService qaDocDocumentService,
+                                 PrChangeGraphService changeGraphs) {
         this.pullRequestRepository = pullRequestRepository;
         this.projectService = projectService;
         this.workspaceService = workspaceService;
@@ -77,6 +80,17 @@ public class PullRequestController {
         this.codeAnalysisRepository = codeAnalysisRepository;
         this.reconcileTaskRepository = reconcileTaskRepository;
         this.qaDocDocumentService = qaDocDocumentService;
+        this.changeGraphs = changeGraphs;
+    }
+
+    @GetMapping("/{prNumber}/changed-areas")
+    public ResponseEntity<PrChangeGraphService.Result> changedAreas(
+            @PathVariable String workspaceSlug, @PathVariable String projectNamespace,
+            @PathVariable Long prNumber, @RequestParam(required = false) Integer prVersion,
+            @RequestParam(required = false) Integer offset) {
+        Workspace workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
+        Project project = projectService.getProjectByWorkspaceAndNamespace(workspace.getId(), projectNamespace);
+        return ResponseEntity.of(changeGraphs.find(project.getId(), prNumber, prVersion, offset));
     }
 
     @GetMapping

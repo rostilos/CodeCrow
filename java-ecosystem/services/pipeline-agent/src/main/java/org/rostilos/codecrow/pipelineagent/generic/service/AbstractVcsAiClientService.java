@@ -332,6 +332,7 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
         return AiAnalysisRequestImpl.builder()
                 .withProjectId(project.getId())
                 .withProjectAiConnection(aiConnection)
+                .withAiCustomParameters(aiConnectionResolver.parametersFor(project, aiConnection))
                 .withProjectVcsConnectionBindingInfo(repository.workspace(), repository.repoSlug())
                 .withProjectAiConnectionTokenDecrypted(
                         tokenEncryptionService.decrypt(aiConnection.getApiKeyEncrypted()))

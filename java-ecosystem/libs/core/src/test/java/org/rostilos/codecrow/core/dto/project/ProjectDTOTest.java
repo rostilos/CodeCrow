@@ -19,6 +19,7 @@ import org.rostilos.codecrow.core.model.vcs.EVcsProvider;
 import org.rostilos.codecrow.core.model.vcs.VcsConnection;
 import org.rostilos.codecrow.core.model.vcs.VcsRepoBinding;
 import org.rostilos.codecrow.core.model.vcs.config.gitlab.GitLabConfig;
+import org.rostilos.codecrow.core.model.workspace.Workspace;
 
 import java.lang.reflect.Field;
 import java.util.List;
@@ -46,7 +47,7 @@ class ProjectDTOTest {
                     1L, "Test Project", "Description", true,
                     10L, "OAUTH_MANUAL", "BITBUCKET_CLOUD",
                     null, "workspace", "repo-slug",
-                    20L, "namespace", "main", "main",
+                    20L, "Review model", null, "namespace", "main", "main",
                     100L, stats, ragConfig,
                     true, false, "WEBHOOK",
                     commandsConfig, true, 50L, 200000, false, true,
@@ -83,6 +84,7 @@ class ProjectDTOTest {
             ProjectDTO dto = new ProjectDTO(
                     1L, "Test", null, true,
                     null, null, null, null, null, null,
+                    null, null,
                     null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null);
@@ -164,11 +166,17 @@ class ProjectDTOTest {
         @DisplayName("should convert project with AI binding")
         void shouldConvertProjectWithAiBinding() {
             Project project = new Project();
+            Workspace workspace = new Workspace();
+            setField(workspace, "id", 9L);
+            project.setWorkspace(workspace);
             setField(project, "id", 1L);
             project.setName("Test");
             project.setIsActive(true);
 
             AIConnection aiConnection = new AIConnection();
+            aiConnection.setWorkspace(workspace);
+            aiConnection.setName("Review model");
+            aiConnection.setAiModel("gpt-6");
             setField(aiConnection, "id", 20L);
 
             ProjectAiConnectionBinding aiBinding = new ProjectAiConnectionBinding();
@@ -178,6 +186,15 @@ class ProjectDTOTest {
             ProjectDTO dto = ProjectDTO.fromProject(project);
 
             assertThat(dto.aiConnectionId()).isEqualTo(20L);
+            assertThat(dto.aiConnectionName()).isEqualTo("Review model");
+            aiConnection.setName(" ");
+            assertThat(ProjectDTO.fromProject(project).aiConnectionName()).isEqualTo("gpt-6");
+
+            Workspace other = new Workspace();
+            setField(other, "id", 10L);
+            aiConnection.setWorkspace(other);
+            assertThat(ProjectDTO.fromProject(project).aiConnectionName()).isNull();
+            assertThat(ProjectDTO.fromProject(project).aiConnectionId()).isNull();
         }
 
         @Test

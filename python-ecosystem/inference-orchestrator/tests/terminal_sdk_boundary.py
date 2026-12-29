@@ -1,6 +1,8 @@
 """Real LangChain/provider serialization regression; HTTP stays in MockTransport."""
 import asyncio
 import json
+from types import SimpleNamespace
+from pydantic import BaseModel
 import httpx
 from unittest.mock import patch
 from langchain.agents import create_agent
@@ -217,6 +219,15 @@ async def exercise_native_openai_review():
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         settings = {**_provider_transport_settings(), 'http_async_client': http}
         with patch('llm.llm_factory._provider_transport_settings', return_value=settings):
+            for name in ('gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-luna'):
+                direct = LLMFactory.create_llm(name, 'OPENAI', 'offline-key')
+                payload = direct.bind_tools([getReviewFileContent]).kwargs
+                request = direct._get_request_payload('review', max_tokens=131_072, **payload)
+                assert 'temperature' not in request and direct.max_retries == 0
+                if name.startswith('gpt-6'):
+                    assert request['max_output_tokens'] == 128_000 and 'input' in request
+                else:
+                    assert request['max_completion_tokens'] == 128_000
             native = LLMFactory.create_llm('unlisted-model', 'OPENAI', 'offline-key', temperature=0.3)
             assert 'temperature' not in native._get_request_payload('review')
             native.profile = {'temperature': True, 'reasoning_output': False}
@@ -409,6 +420,14 @@ async def exercise_runware_responses():
                 ai_custom_parameters={'use_responses_api': True, 'store': False},
             )
             assert compatible.use_responses_api is True and compatible.store is False
+            gemini = LLMFactory.create_llm(
+                'google:gemini@3.8-flash', 'OPENAI_COMPATIBLE', 'offline-test-key',
+                ai_base_url='https://api.runware.ai/v1',
+            )
+            for requested, expected in [(131_072, 65_536), (4096, 4096)]:
+                payload = gemini._get_request_payload('review', max_tokens=requested)
+                assert payload['max_completion_tokens'] == expected and 'temperature' not in payload
+            assert gemini.max_retries == 0
         tools = model.bind_tools([getReviewFileContent])
         prompt = HumanMessage(content='Review a.py')
         call = await tools.ainvoke([prompt])
@@ -425,7 +444,158 @@ async def exercise_runware_responses():
     assert len(requests) == 4, 'A lost Responses API reply must not repeat paid inference'
 
 
+class MuseAnswer(BaseModel):
+    count: int
+
+
+def exercise_muse_wire_constraints():
+    requests = []
+
+    def capture(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "model": requests[-1]["model"],
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": '{"count":2}'}}],
+        })
+
+    parameters = {"type": "object", "properties": {"strict": {"type": "boolean"}}, "required": ["strict"]}
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": parameters, "strict": True}}
+    with httpx.Client(transport=httpx.MockTransport(capture)) as client, patch(
+        "llm.ssrf_safe_transport.create_ssrf_safe_http_client", return_value=client,
+    ), patch("llm.ssrf_safe_transport.create_ssrf_safe_async_http_client", return_value=httpx.AsyncClient()):
+        def model(name):
+            return LLMFactory.create_llm(name, "openai_compatible", "placeholder", ai_base_url="https://example.org/v1")
+
+        muse = model("Muse-Glimmer-1.5-30B-NInfer-3090")
+        for choice in ("required", "lookup", "auto"):
+            muse.bind_tools([tool], tool_choice=choice, parallel_tool_calls=False).invoke("Read")
+        muse.invoke("Read", extra_body={"tools": [tool], "parallel_tool_calls": False,
+                                        "tool_choice": "required", "response_format": {"type": "json_object"}})
+        for body in requests:
+            assert body["tool_choice"] == "auto"
+            assert body["tools"] == [{"type": "function", "function": {"name": "lookup", "parameters": parameters}}]
+        assert "lookup" in requests[1]["messages"][0]["content"]
+        result = muse.with_structured_output(MuseAnswer, include_raw=True).invoke("Count")
+        assert result["parsed"] == MuseAnswer(count=2) and result["parsing_error"] is None
+        assert "count" in requests[-1]["messages"][0]["content"]
+        assert len(requests) == 5
+        assert all("response_format" not in r and "parallel_tool_calls" not in r for r in requests)
+        model("other-model").bind_tools([tool], tool_choice="required", parallel_tool_calls=False).invoke("Read")
+        assert requests[-1]["tool_choice"] == "required" and requests[-1]["parallel_tool_calls"] is False
+        assert requests[-1]["tools"][0]["function"]["strict"] is True
+
+
+async def exercise_muse_serialization_and_terminal_deferral():
+    from langchain.agents.middleware.types import ModelResponse
+    from langchain.agents.structured_output import ToolStrategy
+    from langchain_core.messages import AIMessage
+    from service.agent.recursive_mcp_agent import MuseToolMiddleware
+
+    async def exercise():
+        agent = MuseToolMiddleware()
+        active = 0
+
+        async def read(value):
+            nonlocal active
+            active += 1
+            assert active == 1
+            await asyncio.sleep(0)
+            active -= 1
+            return value
+
+        assert await asyncio.gather(*(agent.awrap_tool_call(i, read) for i in range(3))) == [0, 1, 2]
+
+        async def mixed(_):
+            return ModelResponse(result=[AIMessage(content="", tool_calls=[
+                {"name": "lookup", "args": {}, "id": "read"},
+                {"name": "MuseAnswer", "args": {"count": 1}, "id": "premature"},
+            ])], structured_response=MuseAnswer(count=1))
+
+        response = await agent.awrap_model_call(SimpleNamespace(response_format=ToolStrategy(MuseAnswer)), mixed)
+        assert response.structured_response is None
+        assert [c["id"] for c in response.result[0].tool_calls] == ["read"]
+
+    await exercise()
+
+
+async def exercise_stage_one_full_graph_budget(model_id="offline"):
+    from mcp_use import MCPClient
+    from service.agent.recursive_mcp_agent import RecursiveMCPAgent, agent_graph_recursion_limit
+
+    reads = []
+    calls = []
+    exploration_turns = 12
+
+    @tool
+    def read_source(path: str) -> str:
+        """Read one source excerpt."""
+        reads.append(path)
+        return "Source evidence"
+
+    async def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        turn = len(calls)
+        if turn <= exploration_turns:
+            assert not any("Submit the completed review now" in (m.get("content") or "") for m in body["messages"])
+            if turn == 1:
+                assert body["tool_choice"] == {"type": "function", "function": {"name": "read_source"}}
+            names = ["read_source"] * 3
+            arguments = [{"path": f"example-{turn}-{i}.py"} for i in range(3)]
+        else:
+            assert [t["function"]["name"] for t in body["tools"]] == ["FileReviewBatchOutput"]
+            assert body["tool_choice"]["function"]["name"] == "FileReviewBatchOutput"
+            messages = body["messages"]
+            if model_id == "muse-glimmer-1.5-30b-nvfp4":
+                assert messages[-1]["role"] == "user"
+                assert "FileReviewBatchOutput exactly once" in messages[-1]["content"]
+                messages = messages[:-1]
+                rejected, = [c for m in messages for c in m.get("tool_calls", []) if c["id"] == "broken"]
+                assert json.loads(rejected["function"]["arguments"]) == {}
+                error, = [m for m in messages if m.get("tool_call_id") == "broken"]
+                assert "malformed or truncated" in error["content"]
+            assert messages[-1]["role"] == "tool"
+            if turn == exploration_turns + 2:
+                assert "schema validation" in messages[-1]["content"]
+            names = ["FileReviewBatchOutput"]
+            review = {"file": "a.py"}
+            if turn == exploration_turns + 2:
+                review["analysis_summary"] = "Checked source"
+            arguments = [{"reviews": {" a.py": review}}]
+        tool_calls = [
+            dict(type="function", id=f"call-{turn}-{i}",
+                 function=dict(name=name, arguments=json.dumps(args)))
+            for i, (name, args) in enumerate(zip(names, arguments))
+        ]
+        if model_id == "muse-glimmer-1.5-30b-nvfp4" and turn == exploration_turns:
+            tool_calls.append(dict(type="function", id="broken",
+                                   function=dict(name="read_source", arguments='{"path": "unfinished')))
+        return httpx.Response(200, json={
+            "id": f"offline-{turn}", "model": "offline",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "tool_calls": tool_calls}}],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        schema = FileReviewBatchOutput.for_paths(["a.py"])
+        agent = RecursiveMCPAgent(
+            llm=ChatOpenAI(api_key="offline-test-key", model=model_id, http_async_client=http, max_retries=0),
+            client=MCPClient(), max_steps=exploration_turns,
+            recursion_limit=agent_graph_recursion_limit(exploration_turns, structured_output=True),
+            output_schema=schema, preloaded_tools=[read_source], initial_required_tool_name="read_source",
+            memory_enabled=False, usage_stage="stage_1",
+        )
+        items = [item async for item in agent.stream("Review a.py", manage_connector=False)]
+    assert len(reads) == 36
+    assert len(calls) == 14
+    assert [item.reviews[0].file for item in items if isinstance(item, schema)] == ["a.py"]
+
+
 async def main():
+    await exercise_stage_one_full_graph_budget()
+    await exercise_stage_one_full_graph_budget("muse-glimmer-1.5-30b-nvfp4")
+    await exercise_muse_serialization_and_terminal_deferral()
     await exercise_native_stage_two_limits()
     await exercise_native_openai_review()
     await exercise_native_openrouter_routing()
@@ -442,4 +612,5 @@ async def main():
     await exercise_runware_responses()
     print('Real SDK terminal tools, normalization, correction and saved-context description passed; 0 network/model calls')
 
+exercise_muse_wire_constraints()
 asyncio.run(asyncio.wait_for(main(), timeout=15))

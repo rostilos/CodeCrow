@@ -9,7 +9,7 @@ These models are used for the multi-stage PR review process:
 
 import json
 import logging
-from typing import Optional, List, Literal
+from typing import ClassVar, Optional, List, Literal
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
 from model.output_schemas import CausalLine, CodeReviewIssue
@@ -69,6 +69,7 @@ class FileReviewOutput(BaseModel):
 class FileReviewBatchOutput(BaseModel):
     """Stage 1 Output: Batch of file reviews."""
     reviews: List[FileReviewOutput] = Field(description="List of review results for the files in the batch")
+    _requested_paths: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def for_paths(cls, paths):
@@ -83,19 +84,41 @@ class FileReviewBatchOutput(BaseModel):
             )
 
         # Declare coverage during generation; existing validation still owns partial output.
-        return create_model(cls.__name__, __base__=cls,
-                            __config__=ConfigDict(json_schema_extra=require_file_slots))
+        model = create_model(cls.__name__, __base__=cls,
+                             __config__=ConfigDict(json_schema_extra=require_file_slots))
+        model._requested_paths = frozenset(paths)
+        return model
+
+    @classmethod
+    def _requested_path(cls, path):
+        if isinstance(path, str) and path not in cls._requested_paths:
+            stripped = path.strip()
+            if stripped in cls._requested_paths:
+                return stripped
+        return path
 
     @field_validator("reviews", mode="before")
     @classmethod
     def normalize_path_reviews(cls, value):
         value = cls.decode_json_reviews(value)
         if isinstance(value, dict):
-            if any(isinstance(review, dict) and review.get('file', path) != path
-                   for path, review in value.items()):
-                raise ValueError('Review file must match its path key')
-            return [dict(review, file=path) if isinstance(review, dict) else review
-                    for path, review in value.items()]
+            reviews = {}
+            normalized = 0
+            for key, review in value.items():
+                path = cls._requested_path(key)
+                if path in reviews:
+                    raise ValueError('Duplicate review file after path normalization')
+                if isinstance(review, dict):
+                    file = review.get('file', key)
+                    if cls._requested_path(file) != path:
+                        raise ValueError('Review file must match its path key')
+                    normalized += key != path or file != path
+                    review = dict(review, file=path)
+                reviews[path] = review
+            if normalized:
+                logging.getLogger(__name__).info(
+                    "Normalized whitespace on %d requested Stage 1 review paths", normalized)
+            return list(reviews.values())
         return value
 
     @classmethod

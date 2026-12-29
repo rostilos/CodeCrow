@@ -183,7 +183,7 @@ public class ReviewCommandProcessor implements CommentCommandProcessor {
                 aiConnection.getAiModel(),
                 decryptedApiKey,
                 aiConnection.getBaseUrl(),
-                aiConnection.getCustomParameters(),
+                aiConnectionResolver.parametersFor(project, aiConnection),
                 prId,
                 payload.sourceBranch(),
                 payload.targetBranch(),

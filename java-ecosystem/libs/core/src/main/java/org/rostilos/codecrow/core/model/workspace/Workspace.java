@@ -1,5 +1,6 @@
 package org.rostilos.codecrow.core.model.workspace;
 
+import java.util.Map;
 import com.fasterxml.jackson.annotation.JsonManagedReference;
 import jakarta.persistence.*;
 import org.rostilos.codecrow.core.model.project.Project;
@@ -178,4 +179,11 @@ public class Workspace {
         this.deletionRequestedAt = null;
         this.scheduledDeletionAt = null;
     }
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "reasoning_effort", columnDefinition = "jsonb")
+    private Map<String, String> reasoningEffort;
+
+    public Map<String, String> getReasoningEffort() { return reasoningEffort; }
+    public void setReasoningEffort(Map<String, String> value) { reasoningEffort = value; }
 }

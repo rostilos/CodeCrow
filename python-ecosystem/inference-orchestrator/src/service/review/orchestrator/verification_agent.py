@@ -1674,7 +1674,7 @@ async def _run_verification_tool_loop(
             try:
                 async with asyncio.timeout_at(deadline):
                     attempted = True
-                    response = await invoke_review_model("stage_1_verification_finalization", llm.ainvoke, messages, **reasoning_request_kwargs(llm, ReasoningEffort.HIGH))
+                    response = await invoke_review_model("stage_1_verification_finalization", llm.ainvoke, messages, **reasoning_request_kwargs(llm, ReasoningEffort.HIGH, task="verification"))
                 if getattr(response, "tool_calls", None):
                     incomplete_reason = "finalization_requested_tools"
                 elif not collect(response):

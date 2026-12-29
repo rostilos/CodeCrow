@@ -148,12 +148,16 @@ public class ReportGenerator {
                 qualityGateResult = QualityGateResult.skipped();
             }
 
-            // Build the summary
+            String reportUrl = LinksGenerator.createPlatformAnalysisUrl(getBaseUrl(), analysis, platformPrEntityId);
+            String payload = analysis.getPrChangeSummaryPayload();
+            String graphUrl = reportUrl != null && analysis.getPrVersion() != null && payload != null && !payload.isBlank()
+                    ? reportUrl + "&version=" + analysis.getPrVersion() + "&subTab=changed-areas" : null;
             return AnalysisSummary.builder()
                     .withProjectNamespace(project.getNamespace())
                     .withPullRequestId(analysis.getPrNumber())
                     .withComment(analysis.getComment())
-                    .withPlatformAnalysisUrl(LinksGenerator.createPlatformAnalysisUrl(getBaseUrl(), analysis, platformPrEntityId))
+                    .withPlatformAnalysisUrl(reportUrl)
+                    .withChangedAreasUrl(graphUrl)
                     .withPullRequestUrl(LinksGenerator.createPullRequestUrl(analysis))
                     .withAnalysisDate(analysis.getCreatedAt())
                     .withHighSeverityIssues(highSeverityMetric)

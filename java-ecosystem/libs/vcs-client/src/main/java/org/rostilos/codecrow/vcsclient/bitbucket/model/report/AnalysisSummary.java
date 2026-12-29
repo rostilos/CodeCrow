@@ -13,6 +13,7 @@ public final class AnalysisSummary {
     private final Long pullRequestId;
     private final String comment;
     private final String platformAnalysisUrl;
+    private final String changedAreasUrl;
     private final String pullRequestUrl;
     private final OffsetDateTime analysisDate;
 
@@ -34,6 +35,7 @@ public final class AnalysisSummary {
         this.pullRequestId = builder.pullRequestId;
         this.comment = builder.comment;
         this.platformAnalysisUrl = builder.platformAnalysisUrl;
+        this.changedAreasUrl = builder.changedAreasUrl;
         this.pullRequestUrl = builder.pullRequestUrl;
         this.analysisDate = builder.analysisDate;
         this.highSeverityIssues = builder.highSeverityIssues;
@@ -63,6 +65,10 @@ public final class AnalysisSummary {
 
     public String getPlatformAnalysisUrl() {
         return platformAnalysisUrl;
+    }
+
+    public String getChangedAreasUrl() {
+        return changedAreasUrl;
     }
 
     public String getPullRequestUrl() {
@@ -153,6 +159,7 @@ public final class AnalysisSummary {
         private Long pullRequestId;
         private String comment;
         private String platformAnalysisUrl;
+        private String changedAreasUrl;
         private String pullRequestUrl;
         private OffsetDateTime analysisDate;
         private SeverityMetric highSeverityIssues;
@@ -188,6 +195,11 @@ public final class AnalysisSummary {
 
         public Builder withPlatformAnalysisUrl(String platformAnalysisUrl) {
             this.platformAnalysisUrl = platformAnalysisUrl;
+            return this;
+        }
+
+        public Builder withChangedAreasUrl(String url) {
+            this.changedAreasUrl = url;
             return this;
         }
 

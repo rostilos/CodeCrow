@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.concurrent.Semaphore;
 
 import org.rostilos.codecrow.platformmcp.tool.PlatformMcpTools;
+import org.rostilos.codecrow.platformmcp.tool.impl.GetChangedAreasTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -137,6 +138,19 @@ public class PlatformMcpServer {
             "Get code analysis results for a pull request. Returns issues found, severity counts, and analysis metadata.",
             getAnalysisResultsSchema
         ));
+
+        tools.add(new Tool("getChangedAreas", GetChangedAreasTool.DESCRIPTION, """
+                {
+                  "type": "object",
+                  "properties": {
+                    "prNumber": {"type": "integer", "minimum": 1},
+                    "prVersion": {"type": "integer", "minimum": 1},
+                    "offset": {"type": "integer", "minimum": 0}
+                  },
+                  "required": ["prNumber"],
+                  "additionalProperties": false
+                }
+                """));
 
         // getIssueDetails - Get specific issue details
         String getIssueDetailsSchema = """

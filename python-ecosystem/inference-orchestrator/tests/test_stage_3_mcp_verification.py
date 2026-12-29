@@ -165,7 +165,8 @@ async def test_length_recovery_requests_reasoning_free_plain_report() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="function")
-async def test_tool_result_is_followed_by_tools_disabled_terminal_dismissal() -> None:
+@pytest.mark.parametrize("context,terminal_size", [(None, 1), (200_000, 66_777), (200_000, 72_768)])
+async def test_tool_result_is_followed_by_tools_disabled_terminal_dismissal(context, terminal_size) -> None:
     issue = CodeReviewIssue(
         file="src/a.py",
         line=10,
@@ -229,12 +230,13 @@ async def test_tool_result_is_followed_by_tools_disabled_terminal_dismissal() ->
 
     runtime = Stage3McpRuntime(
         input_token_target=lambda _request: 10_000,
-        estimate_messages_tokens=lambda _messages, **_kwargs: 1,
+        estimate_messages_tokens=lambda _messages, use_mcp_tools: 1 if use_mcp_tools else terminal_size,
         continuation_messages=lambda _prompt, _records: [],
         invoke_report=unexpected_report_fallback,
         response_finished_by_length=lambda _response: False,
     )
     request = SimpleNamespace(
+        maxAllowedTokens=context,
         projectVcsWorkspace="workspace",
         projectVcsRepoSlug="repository",
         localRepoPath="/tmp/target",
@@ -360,6 +362,20 @@ def test_structured_assessments_preserve_valid_records_and_mark_missing_or_inval
     assert assessments["issue_0"]["completed"] is True
     assert all(assessments[key]["verdict"] == "unknown" and not assessments[key]["completed"]
                for key in ("issue_1", "issue_2"))
+
+
+def test_missing_array_close_preserves_assessments_and_citation_checks():
+    content = ('{"report":"Summary","assessments":['
+               '{"issue_id":"a","verdict":"unknown","unresolved_questions":["Which caller?"},'
+               '{"issue_id":"b","verdict":"supported","supporting_evidence":'
+               '[{"file_path":"a.py","snippet":"absent"}]}]}')
+    report, assessments = stage_3_mcp_verification.extract_verification_assessments(
+        content, SimpleNamespace(verification_source={}), {"a": object(), "b": object(), "c": object()})
+    assert report == "Summary"
+    assert assessments["a"]["completed"] and assessments["a"]["unresolvedQuestions"] == ["Which caller?"]
+    assert assessments["b"]["reasonCode"] == "citation_unavailable"
+    assert assessments["b"]["verdict"] == "unknown"
+    assert not assessments["c"]["completed"]
 
 
 @pytest.mark.parametrize("report_complete", [False, True])

@@ -18,6 +18,9 @@ import org.springframework.stereotype.Repository;
 public interface WorkspaceMemberRepository extends JpaRepository<WorkspaceMember, Long> {
     Optional<WorkspaceMember> findByWorkspaceIdAndUserId(Long workspaceId, Long userId);
     @Lock(LockModeType.PESSIMISTIC_WRITE)
+    Optional<WorkspaceMember> findByWorkspaceIdAndUser_Username(Long workspaceId, String username);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT wm FROM WorkspaceMember wm WHERE wm.workspace.id = :workspaceId AND wm.user.id = :userId")
     Optional<WorkspaceMember> findForInviteAcceptance(Long workspaceId, Long userId);
 

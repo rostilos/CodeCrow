@@ -7,8 +7,6 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.NoSuchElementException;
-import java.util.Optional;
 import java.util.UUID;
 
 import org.rostilos.codecrow.core.model.project.Project;
@@ -101,13 +99,29 @@ public class WorkspaceService implements IWorkspaceService {
 
     @Transactional
     public void removeMemberFromWorkspace(Long actorUserId, Long workspaceId, String username) {
-        User target = userRepository.findByUsername(username)
-                .orElseThrow(() -> new IllegalArgumentException("User not found"));
-
-        WorkspaceMember targetMember = workspaceMemberRepository.findByWorkspaceIdAndUserId(workspaceId, target.getId())
-                .orElseThrow(() -> new IllegalArgumentException("Workspace Member not found"));
-
+        WorkspaceMember actor = requireManager(workspaceId, actorUserId);
+        WorkspaceMember targetMember = editableMember(workspaceId, username);
+        if (actor.getId().equals(targetMember.getId())) {
+            throw new SecurityException("You cannot remove yourself from the workspace.");
+        }
         workspaceMemberRepository.delete(targetMember);
+    }
+
+    private WorkspaceMember requireManager(Long workspaceId, Long userId) {
+        return workspaceMemberRepository.findByWorkspaceIdAndUserId(workspaceId, userId)
+                .filter(m -> m.getStatus() == EMembershipStatus.ACTIVE)
+                .filter(m -> m.getRole() == EWorkspaceRole.OWNER || m.getRole() == EWorkspaceRole.ADMIN)
+                .orElseThrow(() -> new SecurityException("The current user does not have editing privileges."));
+    }
+
+    private WorkspaceMember editableMember(Long workspaceId, String username) {
+        WorkspaceMember member = workspaceMemberRepository.findByWorkspaceIdAndUser_Username(workspaceId, username)
+                .filter(m -> m.getStatus() == EMembershipStatus.ACTIVE)
+                .orElseThrow(() -> new IllegalArgumentException("Active workspace member not found."));
+        if (member.getRole() == EWorkspaceRole.OWNER) {
+            throw new SecurityException("Transfer workspace ownership first.");
+        }
+        return member;
     }
 
     @Transactional
@@ -183,24 +197,13 @@ public class WorkspaceService implements IWorkspaceService {
 
     @Transactional
     public void changeWorkspaceRole(Long actorUserId, Long workspaceId, String targetUsername, EWorkspaceRole newRole) {
-        User target = userRepository.findByUsername(targetUsername)
-                .orElseThrow(() -> new IllegalArgumentException("User not found"));
-
-        Optional<WorkspaceMember> optionalWorkspaceMemberActor = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(workspaceId, actorUserId);
-        if (optionalWorkspaceMemberActor.isEmpty()) {
-            throw new SecurityException("The current user does not have editing privileges.");
-        }
-        WorkspaceMember workspaceMemberActor = optionalWorkspaceMemberActor.get();
-        if (workspaceMemberActor.getRole() == EWorkspaceRole.ADMIN
-                && (newRole == EWorkspaceRole.ADMIN || newRole == EWorkspaceRole.OWNER)) {
+        WorkspaceMember actor = requireManager(workspaceId, actorUserId);
+        if (newRole == EWorkspaceRole.OWNER
+                || (actor.getRole() == EWorkspaceRole.ADMIN && newRole == EWorkspaceRole.ADMIN)) {
             throw new SecurityException("The current user does not have editing privileges.");
         }
 
-        WorkspaceMember workspaceMember = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(workspaceId, target.getId())
-                .orElseThrow(() -> new NoSuchElementException("The user is not present in the workspace."));
-
+        WorkspaceMember workspaceMember = editableMember(workspaceId, targetUsername);
         workspaceMember.setRole(newRole);
         workspaceMemberRepository.save(workspaceMember);
     }

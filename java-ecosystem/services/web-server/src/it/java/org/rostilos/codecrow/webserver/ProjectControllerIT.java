@@ -4,6 +4,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+import java.time.OffsetDateTime;
+import java.util.Map;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.*;
@@ -40,6 +45,36 @@ class ProjectControllerIT extends BaseWebServerIT {
     @Nested
     @DisplayName("GET /api/{workspace}/project/project_list")
     class ListProjects {
+        @Test
+        void bothListsShowOnlyTheLatestAcceptedAnalysisPerProject(@Autowired JdbcTemplate jdbc) {
+            String base = "/api/" + workspaceSlug + "/project";
+            for (String name : new String[]{"reviewed", "empty"}) {
+                authenticatedRequest("projowner").body(Map.of("name", name, "namespace", name,
+                                "creationMode", "MANUAL", "mainBranch", "main"))
+                        .post(base + "/create").then().statusCode(anyOf(is(200), is(201)));
+            }
+            jdbc.update("""
+                    INSERT INTO code_analysis (project_id, analysis_type, status, created_at, updated_at,
+                      high_severity_count, medium_severity_count, low_severity_count, total_issues,
+                      info_severity_count, resolved_count, analysis_result, qa_documentation_pending)
+                    SELECT p.id, a.kind, a.status, a.created, now(), 0, 0, 0, 0, 0, 0, 'PASSED', false
+                    FROM project p JOIN workspace w ON p.workspace_id = w.id
+                    CROSS JOIN (VALUES
+                      ('BRANCH_ANALYSIS', 'ACCEPTED', timestamptz '2026-01-01 12:00:00+00'),
+                      ('PR_REVIEW', 'ACCEPTED', timestamptz '2026-01-02 12:00:00+00'),
+                      ('PR_REVIEW', 'PARTIAL', timestamptz '2026-01-03 12:00:00+00')
+                    ) a(kind, status, created)
+                    WHERE w.slug = ? AND p.namespace = 'reviewed'
+                    """, workspaceSlug);
+            for (String path : new String[]{"/project_list", "/projects"}) {
+                String prefix = path.equals("/projects") ? "projects." : "";
+                String latest = authenticatedRequest("projowner").get(base + path).then().statusCode(200)
+                        .body(prefix + "find { it.namespace == 'empty' }.lastAnalysisAt", nullValue())
+                        .extract().path(prefix + "find { it.namespace == 'reviewed' }.lastAnalysisAt");
+                org.assertj.core.api.Assertions.assertThat(OffsetDateTime.parse(latest))
+                        .isEqualTo("2026-01-02T12:00:00Z");
+            }
+        }
 
         @Test
         @DisplayName("List projects — empty workspace — returns empty list")

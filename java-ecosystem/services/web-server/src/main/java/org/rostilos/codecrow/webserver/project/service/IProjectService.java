@@ -3,6 +3,7 @@ package org.rostilos.codecrow.webserver.project.service;
 import java.security.GeneralSecurityException;
 import java.util.List;
 
+import org.rostilos.codecrow.core.dto.project.ProjectDTO;
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.model.project.config.BranchAnalysisConfig;
@@ -30,9 +31,9 @@ public interface IProjectService {
 
         // ==================== Core CRUD ====================
 
-        List<Project> listWorkspaceProjects(Long workspaceId);
+        List<ProjectDTO> listWorkspaceProjects(Long workspaceId);
 
-        Page<Project> listWorkspaceProjectsPaginated(Long workspaceId, String search, int page, int size);
+        Page<ProjectDTO> listWorkspaceProjectsPaginated(Long workspaceId, String search, int page, int size);
 
         Project createProject(Long workspaceId, CreateProjectRequest request);
 

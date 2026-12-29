@@ -11,6 +11,7 @@ Extends BaseOrchestrator for shared batching and LLM infrastructure.
 import asyncio
 import json
 import logging
+from llm.reasoning_policy import reasoning_request_kwargs
 import re
 from typing import Dict, Any, List, Optional, Callable, Set, Sequence
 from llm.provider_errors import raise_if_outcome_unknown
@@ -748,7 +749,7 @@ class QaDocOrchestrator(BaseOrchestrator):
                         packet_messages,
                         start=1,
                     ):
-                        response = await self.llm.ainvoke(messages)
+                        response = await self.llm.ainvoke(messages, **reasoning_request_kwargs(self.llm, None, task="qa"))
                         text = self._extract_text(response)
                         parsed = self._parse_json_from_response(text)
                         if parsed:
@@ -855,7 +856,7 @@ class QaDocOrchestrator(BaseOrchestrator):
 
         if complete_tokens <= token_target:
             try:
-                response = await self.llm.ainvoke(complete_messages)
+                response = await self.llm.ainvoke(complete_messages, **reasoning_request_kwargs(self.llm, None, task="qa"))
                 content = self._extract_text(response)
                 parsed = self._parse_json_from_response(content)
                 return parsed or {
@@ -1199,7 +1200,7 @@ class QaDocOrchestrator(BaseOrchestrator):
         complete_messages = self._messages(system_prompt, prompt)
         complete_tokens = self.estimate_rendered_input_tokens(complete_messages)
         if complete_tokens <= self.input_token_target():
-            response = await self.llm.ainvoke(complete_messages)
+            response = await self.llm.ainvoke(complete_messages, **reasoning_request_kwargs(self.llm, None, task="qa"))
             return self._extract_text(response)
 
         shard_placeholders, shared_records = self._shared_records(
@@ -1296,7 +1297,7 @@ class QaDocOrchestrator(BaseOrchestrator):
         system_prompt = QA_DOC_SYSTEM_PROMPT.format(**placeholders)
         complete_messages = self._messages(system_prompt, prompt)
         if self.prompt_fits(complete_messages):
-            response = await self.llm.ainvoke(complete_messages)
+            response = await self.llm.ainvoke(complete_messages, **reasoning_request_kwargs(self.llm, None, task="qa"))
             return self._extract_text(response)
 
         shard_placeholders, shared_records = self._shared_records(
@@ -1421,7 +1422,7 @@ class QaDocOrchestrator(BaseOrchestrator):
                 logger.warning("QA repository tools unavailable (%s); generating from saved context", type(error).__name__)
                 self.agent_service = None
         from service.review.inference_usage import record_model_response
-        response = await self.llm.ainvoke(messages)
+        response = await self.llm.ainvoke(messages, **reasoning_request_kwargs(self.llm, None, task="qa"))
         record_model_response(response)
         self._log_truncation(response)
         return response
@@ -1868,7 +1869,7 @@ class QaDocOrchestrator(BaseOrchestrator):
                     self.input_token_target(),
                 )
                 return True
-            response = await self.llm.ainvoke(prompt)
+            response = await self.llm.ainvoke(prompt, **reasoning_request_kwargs(self.llm, None, task="qa"))
             content = self._extract_text(response)
             answer = content.strip().upper()
             logger.debug("Relevance check answer: %s", answer)

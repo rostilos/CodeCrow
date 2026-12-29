@@ -470,6 +470,8 @@ class ReviewTraverseRequest(ProposedTreeQueryBinding):
 class ReviewGraphQueryRequest(ProposedTreeQueryBinding):
     """One exact proposed-tree query with optional bounded source windows."""
 
+    # queryCodeGraph can identify a symbol or evidence record without a file.
+    focus_paths: List[str] = Field(default_factory=list, max_length=100)
     token_budget: int | None = Field(default=None, ge=512, le=16000)
 
     pattern: str = Field(default="relations_of", min_length=1, max_length=100)
@@ -484,6 +486,14 @@ class ReviewGraphQueryRequest(ProposedTreeQueryBinding):
     include_source: bool = True
     max_source_windows: int = Field(default=6, ge=1, le=20)
     max_source_characters: int = Field(default=12000, ge=1000, le=60000)
+
+    @field_validator("focus_paths")
+    @classmethod
+    def validate_focus_paths(cls, value: List[str]) -> List[str]:
+        # Exact graph queries can carry a directory hint alongside the target.
+        return super().validate_focus_paths([
+            path.strip().replace("\\", "/").removesuffix("/") for path in value
+        ])
 
 
 class ReviewUnitRequest(ProposedTreeQueryBinding):

@@ -302,7 +302,7 @@ public class SummarizeCommandProcessor implements CommentCommandProcessor {
                 aiConnection.getAiModel(),
                 decryptedApiKey,
                 aiConnection.getBaseUrl(),
-                aiConnection.getCustomParameters(),
+                aiConnectionResolver.parametersFor(project, aiConnection),
                 Long.parseLong(payload.pullRequestId()),
                 payload.sourceBranch(),
                 payload.targetBranch(),

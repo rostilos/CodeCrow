@@ -106,6 +106,7 @@ async def execute_branch_reconciliation_direct(
                 llm,
                 prompt,
                 ReconciliationOutput,
+                task="branch",
                 effort=ReasoningEffort.LOW,
                 label="branch-reconciliation",
             )
@@ -132,7 +133,7 @@ async def execute_branch_reconciliation_direct(
     try:
         response = await invoke_review_model("branch_analysis", llm.ainvoke,
             prompt,
-            **reasoning_request_kwargs(llm, ReasoningEffort.LOW),
+            **reasoning_request_kwargs(llm, ReasoningEffort.LOW, task="branch"),
         )
         content = extract_llm_response_text(response)
 

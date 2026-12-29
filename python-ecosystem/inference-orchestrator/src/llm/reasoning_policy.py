@@ -9,12 +9,15 @@ from utils.llm_delegate import llm_class_names, unwrap_llm_delegate
 
 
 class ReasoningEffort(str, Enum):
-    """OpenRouter's normalized reasoning-effort levels used by review calls."""
+    """Normalized reasoning preferences across supported SDKs."""
 
     NONE = "none"
+    MINIMAL = "minimal"
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
 
 
 def analytical_effort(llm: Any, default: ReasoningEffort) -> ReasoningEffort:
@@ -40,7 +43,9 @@ def stage_one_direct_effort(llm: Any) -> ReasoningEffort:
     return ReasoningEffort.LOW
 
 
-def reasoning_request_kwargs(llm: Any, effort: ReasoningEffort) -> dict[str, Any]:
+def reasoning_request_kwargs(
+    llm: Any, effort: ReasoningEffort | None, *, task: str | None = None,
+) -> dict[str, Any]:
     """Return the reasoning controls supported by the configured connection.
 
     LangChain's ``reasoning`` model field selects the Responses API. CodeCrow's
@@ -50,12 +55,30 @@ def reasoning_request_kwargs(llm: Any, effort: ReasoningEffort) -> dict[str, Any
     """
     delegate = unwrap_llm_delegate(llm)
     names = llm_class_names(llm)
+    policy = getattr(delegate, "_codecrow_reasoning", None)
+    selected = policy.get(task) if isinstance(policy, Mapping) and task else None
+    if selected is not None:
+        try:
+            effort = ReasoningEffort(selected)
+        except (ValueError, TypeError):
+            selected = None
+    if effort is None:
+        return {}
     if "ChatOpenRouter" not in names:
+        if selected and names.intersection({"ChatOpenAI", "ChatAnthropic", "ChatGoogleGenerativeAI"}):
+            kwargs: dict[str, Any] = {"reasoning_effort": effort.value}
+            # Compatible servers sometimes place the same field in extra_body.
+            body = getattr(delegate, "extra_body", None)
+            if isinstance(body, Mapping) and "reasoning_effort" in body:
+                kwargs["extra_body"] = {**body, "reasoning_effort": effort.value}
+            return kwargs
         # Compatible endpoints opt in by configuring this field on the connection.
         if "ChatOpenAI" in names and isinstance(getattr(delegate, "reasoning_effort", None), str):
             return {"reasoning_effort": effort.value}
         return {}
 
+    if isinstance(policy, Mapping) and not policy:
+        return {}  # The synced route does not support reasoning controls.
     configured_body = getattr(delegate, "extra_body", None)
     extra_body = (
         dict(configured_body)
@@ -68,7 +91,7 @@ def reasoning_request_kwargs(llm: Any, effort: ReasoningEffort) -> dict[str, Any
     extra_body["reasoning"] = {"effort": effort.value}
     if "reasoning_effort" in extra_body:
         extra_body["reasoning_effort"] = effort.value
-    kwargs: dict[str, Any] = {"extra_body": extra_body}
+    kwargs = {"extra_body": extra_body}
     if getattr(delegate, "reasoning_effort", None) is not None:
         kwargs["reasoning_effort"] = effort.value
     return kwargs

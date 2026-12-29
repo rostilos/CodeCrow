@@ -317,6 +317,7 @@ public class QaDocGenerationService {
                                                          QaDocGenerationContext ctx) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("project_id", project.getId());
+        payload.put("job_id", org.slf4j.MDC.get("jobId"));
         payload.put("project_name", project.getName());
         payload.put("pr_number", prNumber);
         payload.put("issues_found", issuesFound);
@@ -448,6 +449,10 @@ public class QaDocGenerationService {
             payload.put("ai_provider", aiConn.getProviderKey().name().toLowerCase());
             payload.put("ai_model", aiConn.getAiModel());
             payload.put("ai_api_key", tokenEncryptionService.decrypt(aiConn.getApiKeyEncrypted()));
+            String parameters = aiConnectionResolver.parametersFor(project, aiConn);
+            if (parameters != null) {
+                payload.put("ai_custom_parameters", objectMapper.readTree(parameters));
+            }
             if (aiConn.getBaseUrl() != null) {
                 payload.put("ai_base_url", aiConn.getBaseUrl());
             }

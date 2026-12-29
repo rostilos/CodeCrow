@@ -12,6 +12,7 @@ import org.rostilos.codecrow.core.model.vcs.VcsConnection;
 import org.rostilos.codecrow.core.model.vcs.VcsRepoInfo;
 import org.rostilos.codecrow.core.model.vcs.config.gitlab.GitLabConfig;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 
 public record ProjectDTO(
@@ -26,6 +27,8 @@ public record ProjectDTO(
         String projectVcsWorkspace,
         String projectVcsRepoSlug,
         Long aiConnectionId,
+        String aiConnectionName,
+        OffsetDateTime lastAnalysisAt,
         String namespace,
         String mainBranch,
         String defaultBranch, // Deprecated: use mainBranch. Kept for backward compatibility.
@@ -48,6 +51,10 @@ public record ProjectDTO(
         QaAutoDocConfigDTO qaAutoDocConfig,
         java.util.Map<String, Boolean> reviewChecks) {
     public static ProjectDTO fromProject(Project project) {
+        return fromProject(project, null);
+    }
+
+    public static ProjectDTO fromProject(Project project, OffsetDateTime lastAnalysisAt) {
         Long vcsConnectionId = null;
         String vcsConnectionType = null;
         String vcsProvider = null;
@@ -79,8 +86,16 @@ public record ProjectDTO(
         }
 
         Long aiConnectionId = null;
+        String aiConnectionName = null;
         if (project.getAiBinding() != null && project.getAiBinding().getAiConnection() != null) {
-            aiConnectionId = project.getAiBinding().getAiConnection().getId();
+            var connection = project.getAiBinding().getAiConnection();
+            if (project.getWorkspace() != null && project.getWorkspace().getId() != null
+                    && connection.getWorkspace() != null
+                    && project.getWorkspace().getId().equals(connection.getWorkspace().getId())) {
+                aiConnectionId = connection.getId();
+                aiConnectionName = connection.getName() == null || connection.getName().isBlank()
+                        ? connection.getAiModel() : connection.getName();
+            }
         }
 
         Long defaultBranchId = null;
@@ -179,6 +194,8 @@ public record ProjectDTO(
                 vcsWorkspace,
                 repoSlug,
                 aiConnectionId,
+                aiConnectionName,
+                lastAnalysisAt,
                 project.getNamespace(),
                 mainBranch,
                 defaultBranch,

@@ -113,6 +113,7 @@ public class LlmModelSyncService {
                 existingModel.setDisplayName(model.getDisplayName());
                 existingModel.setContextWindow(model.getContextWindow());
                 existingModel.setSupportsTools(model.isSupportsTools());
+                if (model.getReasoningLevels() != null) existingModel.setReasoningLevels(model.getReasoningLevels());
                 existingModel.setInputPricePerMillion(model.getInputPricePerMillion());
                 existingModel.setOutputPricePerMillion(model.getOutputPricePerMillion());
                 existingModel.setLastSyncedAt(model.getLastSyncedAt());

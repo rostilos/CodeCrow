@@ -148,4 +148,11 @@ public class LlmModel {
     public void setCreatedAt(OffsetDateTime createdAt) {
         this.createdAt = createdAt;
     }
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "reasoning_levels", columnDefinition = "jsonb")
+    private List<String> reasoningLevels;
+
+    public List<String> getReasoningLevels() { return reasoningLevels; }
+    public void setReasoningLevels(List<String> value) { reasoningLevels = value; }
 }

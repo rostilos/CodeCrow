@@ -81,6 +81,11 @@ public class MarkdownAnalysisFormatter implements AnalysisFormatter {
             md.append(summary.getComment()).append("\n\n");
         }
 
+        if (summary.getChangedAreasUrl() != null) {
+            md.append("[View changed areas graph](").append(summary.getChangedAreasUrl())
+                    .append(") — Explore changed files, symbols and their relationships for this review.\n\n");
+        }
+
         // Show resolved issues summary even when there are no unresolved issues
         if (summary.getTotalUnresolvedIssues() == 0 && summary.getResolvedIssues().getCount() > 0) {
             md.append(String.format("| %s Resolved | [%d](%s) | Previously found issues now resolved |\n\n",

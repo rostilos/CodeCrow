@@ -1113,21 +1113,19 @@ def _build_stage_3_prompt_shards(
             packing_token_budget,
         )
     ]
+    def fits(packet: List[_Stage3SemanticRecord]) -> bool:
+        shard = _render_stage_3_semantic_shard(context, packet)
+        return _estimated_prompt_tokens(
+            shard.prompt,
+            use_mcp_tools=shard.use_mcp_tools,
+            mcp_local_only=context.mcp_local_only,
+        ) <= packing_token_budget
+
     packets: List[List[_Stage3SemanticRecord]] = []
     current: List[_Stage3SemanticRecord] = []
     for unit in units:
         candidate = [*current, *unit]
-        candidate_shard = _render_stage_3_semantic_shard(context, candidate)
-        if (
-            current
-            and _estimated_prompt_tokens(
-                candidate_shard.prompt,
-                use_mcp_tools=bool(
-                    candidate_shard.use_mcp_tools and context.review_revision
-                ),
-                mcp_local_only=context.mcp_local_only,
-            ) > packing_token_budget
-        ):
+        if current and not fits(candidate):
             packets.append(current)
             current = list(unit)
         else:
@@ -1136,6 +1134,19 @@ def _build_stage_3_prompt_shards(
         packets.append(current)
     if not packets:
         packets = [[]]
+
+    # A large component can leave an earlier child nearly empty. Move only
+    # whole packets, in admission order, including their dependency anchors.
+    max_children = max(1, max_children)
+    while len(packets) > max_children:
+        overflow = packets[max_children]
+        for packet in packets[:max_children]:
+            if fits([*packet, *overflow]):
+                packet.extend(overflow)
+                del packets[max_children]
+                break
+        else:
+            break
 
     shards = [
         _render_stage_3_semantic_shard(context, packet)
@@ -1183,7 +1194,6 @@ def _build_stage_3_prompt_shards(
                 estimated_tokens,
                 packing_token_budget,
             )
-    max_children = max(1, max_children)
     omitted_shards = shards[max_children:]
     shards = shards[:max_children]
     omitted_record_keys = {

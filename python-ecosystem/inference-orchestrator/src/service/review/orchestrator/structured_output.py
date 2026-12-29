@@ -73,6 +73,7 @@ def structured_output_method(llm: Any) -> Optional[str]:
 def structured_request_kwargs(
     llm: Any,
     effort: ReasoningEffort,
+    task: str | None = None,
 ) -> dict[str, Any]:
     """Build invocation kwargs using the configured provider routing.
 
@@ -80,7 +81,7 @@ def structured_request_kwargs(
     OpenRouter's normal routing. Do not additionally require support for every
     optional request control; that can reject otherwise tool-capable endpoints.
     """
-    return reasoning_request_kwargs(llm, effort)
+    return reasoning_request_kwargs(llm, effort, task=task)
 
 
 def _structured_output_model_and_token_kwargs(
@@ -179,11 +180,12 @@ async def invoke_structured_output(
     *,
     effort: ReasoningEffort,
     label: str,
+    task: str | None = None,
     max_tokens: Optional[int] = None,
 ) -> StructuredOutputInvocation:
     """Invoke one structured call and retain its raw response on parse errors."""
 
-    request_kwargs = structured_request_kwargs(llm, effort)
+    request_kwargs = structured_request_kwargs(llm, effort, task)
     structured_source, token_kwargs = _structured_output_model_and_token_kwargs(
         llm,
         max_tokens,

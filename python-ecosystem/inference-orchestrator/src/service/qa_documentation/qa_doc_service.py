@@ -58,6 +58,7 @@ class QaDocumentationService:
         ai_model: Optional[str] = None,
         ai_api_key: Optional[str] = None,
         ai_base_url: Optional[str] = None,
+        ai_custom_parameters: Optional[Dict[str, Any]] = None,
         diff: Optional[str] = None,
         delta_diff: Optional[str] = None,
         previous_documentation: Optional[str] = None,
@@ -72,6 +73,7 @@ class QaDocumentationService:
         output_language: Optional[str] = "English",
         pr_change_summary: Optional[Dict[str, Any]] = None,
         repository_context: Optional[Dict[str, Any]] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Generate QA documentation for a completed analysis.
@@ -92,6 +94,7 @@ class QaDocumentationService:
             ai_model=ai_model,
             ai_api_key=ai_api_key,
             ai_base_url=ai_base_url,
+            ai_custom_parameters=ai_custom_parameters,
             max_tokens=BaseOrchestrator.request_output_token_limit(context_tokens),
         )
 
@@ -100,7 +103,7 @@ class QaDocumentationService:
         llm = authorize_model(llm, project_id=project_id, operation="qa_documentation",
                             model=ai_model or self._ai_model, provider=ai_provider or self._ai_provider,
                             api_key=ai_api_key or self._ai_api_key)
-        llm = observe_model(llm, project_id=project_id, operation="qa_documentation",
+        llm = observe_model(llm, project_id=project_id, operation="qa_documentation", job_id=job_id,
                             model=ai_model or self._ai_model, provider=ai_provider or self._ai_provider,
                             api_key=ai_api_key or self._ai_api_key)
 
@@ -149,6 +152,7 @@ class QaDocumentationService:
         ai_model=None,
         ai_api_key=None,
         ai_base_url=None,
+        ai_custom_parameters=None,
         max_tokens=None,
     ):
         """Create LLM instance. Prefers per-request credentials over server-level env vars."""
@@ -161,6 +165,7 @@ class QaDocumentationService:
             ai_api_key=api_key,
             temperature=0.3,  # Slightly creative for documentation
             ai_base_url=ai_base_url,
+            ai_custom_parameters=ai_custom_parameters,
             max_tokens=max_tokens,
         )
         profile = getattr(llm, "profile", None)

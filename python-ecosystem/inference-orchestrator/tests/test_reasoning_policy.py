@@ -366,3 +366,28 @@ def test_compatible_endpoint_with_configured_effort_uses_invocation_effort():
     assert reasoning_request_kwargs(model, ReasoningEffort.MEDIUM) == {"reasoning_effort": "medium"}
     assert reasoning_request_kwargs(model, ReasoningEffort.NONE) == {"reasoning_effort": "none"}
     assert model.reasoning_effort == "high"
+
+
+def test_project_policy_replaces_only_selected_tasks_and_survives_delegate():
+    llm = ChatOpenRouter([], extra_body={"provider": {"only": ["locked"]}})
+    llm._codecrow_reasoning = {"exploration": "xhigh", "synthesis": "low", "repair": "none"}
+    wrapped = SimpleNamespace(__codecrow_delegate__=llm)
+    for task, expected in [("exploration", "xhigh"), ("synthesis", "low"), ("repair", "none")]:
+        kwargs = reasoning_request_kwargs(wrapped, ReasoningEffort.MEDIUM, task=task)
+        assert kwargs == {"extra_body": {"provider": {"only": ["locked"]}, "reasoning": {"effort": expected}}}
+    assert llm.extra_body == {"provider": {"only": ["locked"]}}
+    llm._codecrow_reasoning = {}
+    assert reasoning_request_kwargs(wrapped, ReasoningEffort.MEDIUM, task="exploration") == {}
+
+
+def test_policy_reaches_installed_provider_sdks_offline():
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    tests = Path(__file__).parent
+    subprocess.run(
+        [sys.executable, str(tests / "fixtures/reasoning_settings.py")],
+        env={**os.environ, "PYTHONPATH": str(tests.parent / "src")}, check=True, timeout=30,
+    )

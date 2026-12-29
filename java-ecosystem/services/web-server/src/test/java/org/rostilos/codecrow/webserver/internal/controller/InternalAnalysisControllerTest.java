@@ -12,6 +12,7 @@ import org.rostilos.codecrow.core.model.codeanalysis.IssueCategory;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
 import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
+import org.rostilos.codecrow.webserver.analysis.service.PrChangeGraphService;
 import org.rostilos.codecrow.webserver.project.service.ProjectService;
 import org.springframework.http.ResponseEntity;
 
@@ -30,13 +31,20 @@ class InternalAnalysisControllerTest {
 
     @Mock private CodeAnalysisService codeAnalysisService;
     @Mock private ProjectService projectService;
+    @Mock private PrChangeGraphService changeGraphs;
     @Mock private Project project;
 
     private InternalAnalysisController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new InternalAnalysisController(codeAnalysisService, projectService);
+        controller = new InternalAnalysisController(codeAnalysisService, projectService, changeGraphs);
+    }
+
+    @Test
+    void missingChangedAreasDoNotFallBackToAnotherProjectOrVersion() {
+        assertThat(controller.changedAreas(42L, PROJECT_ID, 7, 20).getStatusCode().value()).isEqualTo(404);
+        org.mockito.Mockito.verify(changeGraphs).find(PROJECT_ID, 42L, 7, 20);
     }
 
     @Test

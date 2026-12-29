@@ -26,6 +26,7 @@ from service.review.change_graph import graph_symbol_context
 from utils.diff_processor import (
     DiffChangeType,
     ProcessedDiff,
+    compact_inline_png,
     process_complete_diff,
 )
 from utils.task_context_builder import build_task_context
@@ -457,6 +458,24 @@ def _available_stage1_agent_tools(
         return STAGE1_AGENT_TOOL_NAMES.intersection(available)
     except TypeError:
         return STAGE1_AGENT_TOOL_NAMES - STAGE1_OPTIONAL_RUNTIME_TOOL_NAMES
+
+
+def _stage1_tool_inventory(
+    request: ReviewRequestDto, agent_service: Optional["AgentExecutionService"],
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Use the same request-bound graph projection for packing and execution."""
+    available = _available_stage1_agent_tools(agent_service) if getattr(request, "useMcpTools", False) else frozenset()
+    repository = STAGE1_VCS_TOOL_NAMES.intersection(available)
+    overlay = getattr(request, "localReviewOverlayPath", None)
+    if STAGE1_REVIEW_FILE_TOOL_NAME in repository and isinstance(overlay, str) and overlay.strip():
+        # The bound read covers both proposed and unchanged paths.
+        repository = repository.difference({STAGE1_BRANCH_FILE_TOOL_NAME})
+    else:
+        repository = repository.difference({STAGE1_REVIEW_FILE_TOOL_NAME, "searchReviewSource"})
+    structural = STAGE1_STRUCTURAL_TOOL_NAMES.intersection(available)
+    if structural and not (repository and _has_exact_proposed_tree_binding(request)):
+        structural = frozenset()
+    return repository, structural, STAGE1_OPTIONAL_RUNTIME_TOOL_NAMES.intersection(available)
 
 
 def _stage1_schema_declaration_bytes(paths: Sequence[str] = ()) -> int:
@@ -1180,12 +1199,20 @@ def _prepare_stage1_prompt_material(
                 ):
                     complete_current_file_paths.add(file_info.path)
 
+        prompt_diff = compact_inline_png(file_diff)
+        prompt_source = compact_inline_png(current_code)
+        if prompt_diff != file_diff or prompt_source != current_code:
+            # The exact bytes are still available to source tools. Do not
+            # suppress a read as a duplicate based on a digest in the prompt.
+            complete_current_file_paths.discard(file_info.path)
+            if current_code == _COMPLETE_ADDED_SOURCE_MARKER:
+                prompt_source = "[Added source follows in the diff. Embedded PNGs are represented by digest.]"
         batch_files_data.append({
             "path": file_info.path,
             "type": change_type.value.upper(),
             "focus_areas": file_info.focus_areas,
-            "current_code": current_code,
-            "diff": file_diff or "(Diff unavailable)",
+            "current_code": prompt_source,
+            "diff": prompt_diff or "(Diff unavailable)",
             "is_incremental": is_incremental,
         })
 
@@ -1322,6 +1349,15 @@ def _render_stage1_prompt(
         ),
         review_file_tool_available=review_file_tool_available,
         directory_tool_available=directory_tool_available,
+        # LocalRepoClient resolves either name to the same pinned snapshot.
+        # Avoid asking Glimmer to reproduce a long hex ref during directory lookup.
+        directory_ref=(
+            getattr(material.request, "localRepoTargetBranch", "")
+            if getattr(material.request, "aiModel", None) == "muse-glimmer-1.5-30b-nvfp4"
+            and getattr(material.request, "localRepoPath", None)
+            and getattr(material.request, "localRepoRevision", None)
+            else ""
+        ),
         target_branch=str(
             getattr(material.request, "localRepoRevision", None)
             or material.request.get_target_head_commit_hash()
@@ -1337,6 +1373,8 @@ def _render_stage1_prompt(
         plugin_context=plugin_context_text,
         batch_boundary_context=material.boundary_context,
     )
+    if any(item.get("_omit_change_context") for item in material.batch_items):
+        return prompt + "\n[Optional PR change context omitted for source review. Use the diff and available tools.]", plugin_context_text
     summary = getattr(material.request, "prChangeSummary", None)
     prepared = material.prepared_context
     if prepared.change_context is None:
@@ -1346,6 +1384,8 @@ def _render_stage1_prompt(
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             logger.warning('Optional PR change context malformed; source review continues')
             prepared.change_context = {}
+    if structural_tools_available is None:
+        structural_tools_available = prepared.structural_agent_mode
     if structural_tools_available or structural_context_text:
         # The graph remains queryable. Keep the batch's review plan and named
         # file relationships here; the host briefing supplies the exact units.
@@ -2642,6 +2682,8 @@ async def execute_stage_1_file_reviews(
     agent_service: Optional["AgentExecutionService"] = None,
 ) -> List[CodeReviewIssue]:
     prepared_context = _build_stage_1_prepared_context(request, processed_diff, is_incremental)
+    _, structural_tools, _ = _stage1_tool_inventory(request, agent_service)
+    prepared_context.structural_agent_mode = bool(structural_tools)
     inference_profile = inference_profile or build_review_inference_profile(
         request,
         processed_diff,
@@ -3004,59 +3046,18 @@ async def review_file_batch(
         specialist_directive += "\nInvestigate a remaining category-specific failure or disconfirming case. Avoid repeating resolved work."
         material.boundary_context += specialist_directive
     batch_file_paths = material.batch_file_paths
-    requested_agentic_mode = (
-        agent_service is not None and bool(request.useMcpTools)
-    )
-    available_agent_tools = (
-        _available_stage1_agent_tools(agent_service)
-        if requested_agentic_mode
-        else frozenset()
-    )
-    repository_agent_tools = STAGE1_VCS_TOOL_NAMES.intersection(
-        available_agent_tools
-    )
-    review_overlay_path = getattr(request, "localReviewOverlayPath", None)
-    review_file_tool_available = bool(
-        STAGE1_REVIEW_FILE_TOOL_NAME in repository_agent_tools
-        and isinstance(review_overlay_path, str)
-        and review_overlay_path.strip()
-    )
-    if not review_file_tool_available:
-        repository_agent_tools = repository_agent_tools.difference({
-            STAGE1_REVIEW_FILE_TOOL_NAME, "searchReviewSource",
-        })
-    else:
-        # One request-bound read tool covers both proposed and unchanged paths.
-        # Removing the target-only alternative prevents a model from silently
-        # selecting stale source for a changed path discovered through the graph.
-        repository_agent_tools = repository_agent_tools.difference({
-            STAGE1_BRANCH_FILE_TOOL_NAME,
-        })
-    agentic_mode = bool(requested_agentic_mode and repository_agent_tools)
-    available_structural_tools = STAGE1_STRUCTURAL_TOOL_NAMES.intersection(
-        available_agent_tools
-    )
-    structural_agent_mode = bool(
-        agentic_mode
-        and available_structural_tools
-        and _has_exact_proposed_tree_binding(request)
-    )
+    repository_agent_tools, available_structural_tools, optional_tools = _stage1_tool_inventory(request, agent_service)
+    review_file_tool_available = STAGE1_REVIEW_FILE_TOOL_NAME in repository_agent_tools
+    agentic_mode = bool(repository_agent_tools)
+    structural_agent_mode = bool(available_structural_tools)
     local_only_agent_required = getattr(request, "mcpLocalOnly", False) is True
-    if local_only_agent_required and (
-        not requested_agentic_mode
-        or not review_file_tool_available
-        or not agentic_mode
-    ):
+    if local_only_agent_required and not review_file_tool_available:
         raise RuntimeError(
             "Local-only Stage 1 requires getReviewFileContent with its exact "
             "request binding; "
             "direct review fallback is disabled"
         )
-    agent_tool_names = frozenset(
-        repository_agent_tools
-        | STAGE1_OPTIONAL_RUNTIME_TOOL_NAMES.intersection(available_agent_tools)
-        | (available_structural_tools if structural_agent_mode else frozenset())
-    )
+    agent_tool_names = frozenset(repository_agent_tools | optional_tools | available_structural_tools)
     if (structural_agent_mode and available_structural_tools != STAGE1_STRUCTURAL_TOOL_NAMES
             or agentic_mode and not repository_agent_tools.intersection({STAGE1_BRANCH_FILE_TOOL_NAME, STAGE1_REVIEW_FILE_TOOL_NAME})):
         material.partial_tool_inventory = tuple(sorted(agent_tool_names))
@@ -3679,6 +3680,7 @@ async def _invoke_stage_1_batch_llm(
     agent_degradation_emitted = False
     if agent_service is not None:
         from service.agent import AgentExecutionRequest
+        from service.agent.recursive_mcp_agent import agent_graph_recursion_limit
 
         resolved_agent_tools = (
             _available_stage1_agent_tools(agent_service)
@@ -3764,10 +3766,12 @@ async def _invoke_stage_1_batch_llm(
                     "workspace": request.projectVcsWorkspace, "repoSlug": request.projectVcsRepoSlug,
                 }
                 exploration_instruction += " Use searchReviewSource for literal config keys, flags, tests or documentation. Follow its coverage and open the deciding source range."
+            exploration_steps = agent_max_steps or STAGE1_AGENT_MAX_STEPS
             execution = await agent_service.execute(AgentExecutionRequest(
                 prompt=prompt,
                 allowed_tool_names=resolved_agent_tools,
-                max_steps=agent_max_steps or STAGE1_AGENT_MAX_STEPS,
+                max_steps=exploration_steps,
+                recursion_limit=agent_graph_recursion_limit(exploration_steps, structured_output=True),
                 reasoning_effort=analytical_effort(llm, ReasoningEffort.MEDIUM),
                 max_output_tokens=review_output_token_limit(llm, STAGE1_AGENT_MAX_OUTPUT_TOKENS),
                 timeout_seconds=STAGE1_AGENT_TIMEOUT_SECONDS,
@@ -4008,6 +4012,7 @@ async def _invoke_stage_1_batch_llm(
                 llm,
                 direct_prompt,
                 FileReviewBatchOutput.for_paths(recovery_paths),
+                task="synthesis",
                 effort=stage_one_direct_effort(llm),
                 label=f"stage-1-{label}",
                 max_tokens=direct_output_limit,
@@ -4064,6 +4069,7 @@ async def _invoke_stage_1_batch_llm(
                 ReasoningEffort.NONE
                 if force_unstructured
                 else stage_one_direct_effort(llm),
+                task="synthesis",
             ),
         )
         content = extract_llm_response_text(response)

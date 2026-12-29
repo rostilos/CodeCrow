@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 STAGE3_AGENT_MAX_OUTPUT_TOKENS = 131_072
+STAGE3_REPORT_OUTPUT_RESERVE = 20_000
 
 
 _TERMINAL_FINALIZATION_INSTRUCTION = (
@@ -356,7 +357,14 @@ def _decode_report_envelope(content: str) -> tuple[str, Any] | None:
     if not outer.startswith("{"):
         return None
     try:
-        _, payload = load_json_with_local_repairs(content)
+        try:
+            _, payload = load_json_with_local_repairs(content)
+        except json.JSONDecodeError as error:
+            # A complete assessment can close its object one bracket too soon.
+            if error.doc != outer or outer[error.pos:error.pos + 1] != "}":
+                raise
+            payload = json.loads(outer[:error.pos] + "]" + outer[error.pos:])
+            logger.warning("[Stage 3] Restored missing array delimiter in report envelope")
     except (ValueError, TypeError):
         match = _REPORT_MEMBER.match(outer)
         if not match:
@@ -719,6 +727,19 @@ async def _execute_stage_3_mcp_verification(
                 messages,
                 use_mcp_tools=use_mcp_tools,
             )
+            if not use_mcp_tools and verification_records and estimated_tokens > token_target:
+                # A completed read can exceed the packing target. Use the declared
+                # context for the existing terminal turn, reserving its full output.
+                context = getattr(request, "maxAllowedTokens", None)
+                if type(context) is int:
+                    # The bound tool-selection limit does not apply to the direct report.
+                    reserve = max(STAGE3_REPORT_OUTPUT_RESERVE,
+                                  review_output_token_limit(llm, STAGE3_REPORT_OUTPUT_RESERVE))
+                    if context - reserve > token_target:
+                        logger.info("Final verification using declared context for tool results: "
+                                    "packing_target=%d context=%d reserved_output=%d",
+                                    token_target, context, reserve)
+                        token_target = context - reserve
             if estimated_tokens > token_target:
                 continuation_messages = runtime.continuation_messages(
                     prompt,
@@ -778,7 +799,7 @@ async def _execute_stage_3_mcp_verification(
                 state["attempted"] = True
                 response = await invoke_review_model("stage_3_mcp_verification", llm.ainvoke,
                     messages,
-                    **reasoning_request_kwargs(llm, ReasoningEffort.LOW),
+                    **reasoning_request_kwargs(llm, ReasoningEffort.LOW, task="final_verification"),
                 )
             messages.append(response)
 

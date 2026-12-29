@@ -6,6 +6,7 @@ Compacts reviewable text diffs instead of dropping them when raw-diff limits
 are hit.
 """
 
+import base64
 import os
 import re
 import logging
@@ -15,6 +16,34 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+
+_INLINE_PNG = re.compile(
+    r'(?:"image/png"[ \t]*:[ \t]*"|data:image/png;base64,)'
+    r'(?P<data>iVBORw0KGgo[A-Za-z0-9+/= ]+)(?=["\')]|&quot;)'
+)
+
+
+def _image_summary(match: re.Match) -> str:
+    """Summarize only declared PNG bytes in a text prompt, never the source diff."""
+    encoded = match["data"]
+    try:
+        png = base64.b64decode(encoded.replace(" ", ""), validate=True)
+    except ValueError:
+        return match[0]
+    if not (png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            and png.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")):
+        return match[0]
+    width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+    marker = f"[PNG {width}x{height}, {len(png)} bytes, sha256={hashlib.sha256(png).hexdigest()}]"
+    return match[0].replace(encoded, marker) if len(marker) < len(encoded) else match[0]
+
+
+def compact_inline_png(text: str) -> str:
+    """Preserve source, line boundaries and the identity of each binary attachment."""
+    if not text or "iVBORw0KGgo" not in text:
+        return text
+    return _INLINE_PNG.sub(_image_summary, text)
 
 
 # Constants from environment or defaults (matching MCP server LargeContentFilter)

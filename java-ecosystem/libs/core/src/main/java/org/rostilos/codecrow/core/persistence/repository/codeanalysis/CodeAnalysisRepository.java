@@ -15,6 +15,20 @@ import java.util.Optional;
 
 @Repository
 public interface CodeAnalysisRepository extends JpaRepository<CodeAnalysis, Long> {
+    interface LatestAnalysis {
+        Long getProjectId();
+        OffsetDateTime getLastAnalysisAt();
+    }
+
+    @Query("""
+            SELECT a.project.id AS projectId, MAX(a.createdAt) AS lastAnalysisAt
+            FROM CodeAnalysis a
+            WHERE a.project.workspace.id = :workspaceId AND a.project.id IN :projectIds
+              AND a.status = org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.ACCEPTED
+            GROUP BY a.project.id
+            """)
+    List<LatestAnalysis> latestByProject(@Param("workspaceId") Long workspaceId, @Param("projectIds") List<Long> projectIds);
+
     // Fetch issues separately: collection joins repeat the large saved source payload per issue.
     interface PendingQaDocumentation {
         Long getId();
