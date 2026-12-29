@@ -47,6 +47,19 @@ class IssueDeduplicationServiceTest {
         return createIssue(filePath, line, category, severity, title, "--- a/" + filePath + "\n+++ b/" + filePath + "\n- old\n+ new");
     }
 
+    @Test
+    void blankTitlesCannotJoinDifferentLocationsThroughADetailedReason() {
+        var first = createIssue("A.java", 10, IssueCategory.BUG_RISK, IssueSeverity.HIGH, "old");
+        var second = createIssue("A.java", 53, IssueCategory.BUG_RISK, IssueSeverity.HIGH, "new");
+        first.setTitle(null);
+        second.setTitle("  ");
+        first.setReason("A detailed explanation repeated in two independent code paths.");
+        second.setReason(first.getReason());
+        assertThat(service.deduplicateAtIngestion(List.of(first, second))).containsExactly(first, second);
+        second.setLineNumber(10);
+        assertThat(service.deduplicateAtIngestion(List.of(first, second))).hasSize(1);
+    }
+
     // ── Edge cases ───────────────────────────────────────────────────────
 
     @Nested
@@ -302,6 +315,16 @@ class IssueDeduplicationServiceTest {
     @Nested
     @DisplayName("Exact narrative safety net")
     class ExactNarrativeDedup {
+
+        @Test
+        void sameDetailedExplanationAndLineCanSurviveATitleChange() {
+            var first = createIssue("src/Policy.java", 10, IssueCategory.SECURITY, IssueSeverity.MEDIUM, "Missing check");
+            var second = createIssue("src/Policy.java", 10, IssueCategory.SECURITY, IssueSeverity.HIGH, "Unsafe update");
+            first.setReason("The update executes without checking workspace ownership.");
+            second.setReason(first.getReason());
+            assertThat(service.deduplicateAtIngestion(List.of(first, second))).singleElement()
+                    .extracting(CodeAnalysisIssue::getSeverity).isEqualTo(IssueSeverity.HIGH);
+        }
 
         @Test
         @DisplayName("should collapse recreated history despite anchor and category drift")

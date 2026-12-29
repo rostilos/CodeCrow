@@ -12,6 +12,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
+import java.util.LinkedHashSet;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -274,6 +276,8 @@ public class CommentOnBitbucketCloudAction {
             if (deleteResponse.isSuccessful()) {
                 LOGGER.debug("Deleted comment ID: {}", commentId);
             } else {
+                org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(deleteResponse,
+                        deleteResponse.code() == 403 && deleteResponse.body() != null ? deleteResponse.peekBody(65_536).string() : "");
                 LOGGER.debug("Failed to delete comment ID: {}", commentId);
             }
         }
@@ -311,33 +315,40 @@ public class CommentOnBitbucketCloudAction {
         }
     }
     
-    /**
-     * Delete comments containing a specific marker text.
-     * @param marker The marker text to search for in comment content
-     * @return Number of comments deleted
-     */
     public String findCommentByMarker(String marker) throws IOException {
-        return findCommentsByMarkers(java.util.List.of(marker)).stream().findFirst().orElse(null);
+        return findCommentsByMarkers(List.of(marker)).stream().findFirst().orElse(null);
     }
 
-    public java.util.List<String> findCommentsByMarkers(java.util.List<String> markers) throws IOException {
-        var ids = new java.util.LinkedHashSet<String>();
-        String url = String.format("https://api.bitbucket.org/2.0/repositories/%s/%s/pullrequests/%s/comments",
+    public List<String> findCommentsByMarkers(List<String> markers) throws IOException {
+        return findCommentGroups(Map.of("matches", markers)).get("matches");
+    }
+
+    /** Collect every page before any mutation can shift pagination. */
+    public Map<String, List<String>> findCommentGroups(Map<String, List<String>> markers) throws IOException {
+        var matches = new LinkedHashMap<String, LinkedHashSet<String>>();
+        markers.keySet().forEach(group -> matches.put(group, new LinkedHashSet<>()));
+        String url = String.format("https://api.bitbucket.org/2.0/repositories/%s/%s/pullrequests/%s/comments?pagelen=100",
                 vcsRepoInfo.getRepoWorkspace(), vcsRepoInfo.getRepoSlug(), prNumber);
+        var mapper = new ObjectMapper();
         while (url != null) {
             try (Response response = authorizedOkHttpClient.newCall(new Request.Builder().url(url).get().build()).execute()) {
-                JsonNode page = new ObjectMapper().readTree(validate(response));
+                JsonNode page = mapper.readTree(validate(response));
                 for (JsonNode comment : page.path("values")) {
+                    if (comment.path("deleted").asBoolean() || !comment.hasNonNull("id")) continue;
                     String content = comment.path("content").path("raw").asText();
-                    if (!comment.path("deleted").asBoolean() && markers.stream().anyMatch(marker ->
-                            content.contains(marker) || content.contains(hideCodeCrowMarkers(marker)))) {
-                        ids.add(comment.path("id").asText());
-                    }
+                    markers.forEach((group, alternatives) -> {
+                        if (alternatives.stream().anyMatch(marker ->
+                                content.contains(marker) || content.contains(hideCodeCrowMarkers(marker)))) {
+                            matches.get(group).add(comment.path("id").asText());
+                        }
+                    });
                 }
                 url = page.hasNonNull("next") ? page.get("next").asText() : null;
             }
         }
-        return java.util.List.copyOf(ids);
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        matches.forEach((group, ids) -> result.put(group, List.copyOf(ids)));
+        return result;
     }
 
     public int deleteCommentsByMarker(String marker) throws IOException {
@@ -412,6 +423,7 @@ public class CommentOnBitbucketCloudAction {
                     throw new IllegalStateException("Could not retrieve response content", e);
                 }
             }).orElse("Request failed but Bitbucket didn't respond with a proper error message");
+            org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(response, error);
             throw new IOException(error);
         } else {
             assert response.body() != null;

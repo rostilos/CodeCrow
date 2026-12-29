@@ -1,21 +1,24 @@
 package org.rostilos.codecrow.webserver.analytics.controller;
 
-import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
+import jakarta.validation.Valid;
 import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
-import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
+import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueSeverity;
+import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
-import org.rostilos.codecrow.security.annotations.IsWorkspaceReviewer;
+import org.rostilos.codecrow.core.service.CodeAnalysisService;
 import org.rostilos.codecrow.security.annotations.IsWorkspaceMember;
+import org.rostilos.codecrow.security.annotations.IsWorkspaceReviewer;
+import org.rostilos.codecrow.webserver.analysis.dto.request.BulkStatusUpdateRequest;
+import org.rostilos.codecrow.webserver.analysis.dto.request.IssueStatusUpdateRequest;
 import org.rostilos.codecrow.webserver.analysis.dto.response.AnalysesHistoryResponse;
 import org.rostilos.codecrow.webserver.analysis.dto.response.AnalysisReportResponse;
+import org.rostilos.codecrow.webserver.analysis.dto.response.BulkStatusUpdateResponse;
 import org.rostilos.codecrow.webserver.analysis.dto.response.IssueStatusUpdateResponse;
 import org.rostilos.codecrow.webserver.analysis.service.AnalysisService;
 import org.rostilos.codecrow.webserver.analytics.service.ProjectAnalyticsService;
 import org.rostilos.codecrow.webserver.project.service.ProjectService;
-import org.rostilos.codecrow.core.model.project.Project;
-import org.rostilos.codecrow.core.service.CodeAnalysisService;
 import org.rostilos.codecrow.webserver.workspace.service.WorkspaceService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -363,32 +366,10 @@ public class ProjectAnalyticsController {
             return ResponseEntity.notFound().build();
         }
         
-        // Validate issue belongs to project
-        Optional<CodeAnalysisIssue> optionalIssue = analysisService.findIssueById(issueId);
-        if (optionalIssue.isEmpty()) {
-            return ResponseEntity.notFound().build();
-        }
-        
-        CodeAnalysisIssue issue = optionalIssue.get();
-        if (issue.getAnalysis() == null || 
-            issue.getAnalysis().getProject() == null ||
-            !issue.getAnalysis().getProject().getId().equals(project.getId())) {
-            return ResponseEntity.notFound().build();
-        }
-        
         IssueStatusUpdateResponse response = analysisService.updateIssueStatus(
-                issueId, 
-                request.isResolved(), 
-                request.getComment(), 
-                null,
-                request.getResolvedByPr(),
-                request.getResolvedCommitHash()
-        );
-        
-        if (!response.success()) {
-            return ResponseEntity.badRequest().body(response);
-        }
-        
+                project, issueId, request);
+        if (!response.success()) return ResponseEntity.notFound().build();
+
         return ResponseEntity.ok(response);
     }
 
@@ -401,7 +382,7 @@ public class ProjectAnalyticsController {
     public ResponseEntity<BulkStatusUpdateResponse> bulkUpdateIssueStatus(
             @PathVariable String workspaceSlug,
             @PathVariable String projectNamespace,
-            @RequestBody BulkStatusUpdateRequest request
+            @Valid @RequestBody BulkStatusUpdateRequest request
     ) {
         // Validate workspace and project
         var workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
@@ -411,43 +392,7 @@ public class ProjectAnalyticsController {
             return ResponseEntity.notFound().build();
         }
         
-        int successCount = 0;
-        int failureCount = 0;
-        List<Long> failedIds = new ArrayList<>();
-
-        for (Long issueId : request.getIssueIds()) {
-            // Validate each issue belongs to project
-            Optional<CodeAnalysisIssue> optionalIssue = analysisService.findIssueById(issueId);
-            if (optionalIssue.isEmpty()) {
-                failureCount++;
-                failedIds.add(issueId);
-                continue;
-            }
-            
-            CodeAnalysisIssue issue = optionalIssue.get();
-            if (issue.getAnalysis() == null || 
-                issue.getAnalysis().getProject() == null ||
-                !issue.getAnalysis().getProject().getId().equals(project.getId())) {
-                failureCount++;
-                failedIds.add(issueId);
-                continue;
-            }
-            
-            IssueStatusUpdateResponse updateResponse = analysisService.updateIssueStatus(issueId, request.isResolved(), request.getComment(), null);
-            if (updateResponse.success()) {
-                successCount++;
-            } else {
-                failureCount++;
-                failedIds.add(issueId);
-            }
-        }
-
-        BulkStatusUpdateResponse response = new BulkStatusUpdateResponse();
-        response.setSuccessCount(successCount);
-        response.setFailureCount(failureCount);
-        response.setFailedIds(failedIds);
-        response.setNewStatus(request.isResolved() ? "resolved" : "open");
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(analysisService.updateIssueStatuses(project, request));
     }
 
     private static Map<String, Integer> emptyIssueCategories() {
@@ -639,58 +584,5 @@ public class ProjectAnalyticsController {
             public String getLastScan() { return lastScan; }
             public void setLastScan(String lastScan) { this.lastScan = lastScan; }
         }
-    }
-
-    public static class IssueStatusUpdateRequest {
-        private boolean isResolved;
-        private String comment;
-        private Long resolvedByPr;
-        private String resolvedCommitHash;
-
-        public boolean isResolved() { return isResolved; }
-        public void setIsResolved(boolean resolved) { this.isResolved = resolved; }
-
-        public String getComment() { return comment; }
-        public void setComment(String comment) { this.comment = comment; }
-        
-        public Long getResolvedByPr() { return resolvedByPr; }
-        public void setResolvedByPr(Long resolvedByPr) { this.resolvedByPr = resolvedByPr; }
-        
-        public String getResolvedCommitHash() { return resolvedCommitHash; }
-        public void setResolvedCommitHash(String resolvedCommitHash) { this.resolvedCommitHash = resolvedCommitHash; }
-    }
-
-    public static class BulkStatusUpdateRequest {
-        private List<Long> issueIds;
-        private boolean isResolved;
-        private String comment;
-
-        public List<Long> getIssueIds() { return issueIds; }
-        public void setIssueIds(List<Long> issueIds) { this.issueIds = issueIds; }
-
-        public boolean isResolved() { return isResolved; }
-        public void setIsResolved(boolean resolved) { this.isResolved = resolved; }
-
-        public String getComment() { return comment; }
-        public void setComment(String comment) { this.comment = comment; }
-    }
-
-    public static class BulkStatusUpdateResponse {
-        private int successCount;
-        private int failureCount;
-        private List<Long> failedIds;
-        private String newStatus;
-
-        public int getSuccessCount() { return successCount; }
-        public void setSuccessCount(int successCount) { this.successCount = successCount; }
-
-        public int getFailureCount() { return failureCount; }
-        public void setFailureCount(int failureCount) { this.failureCount = failureCount; }
-
-        public List<Long> getFailedIds() { return failedIds; }
-        public void setFailedIds(List<Long> failedIds) { this.failedIds = failedIds; }
-
-        public String getNewStatus() { return newStatus; }
-        public void setNewStatus(String newStatus) { this.newStatus = newStatus; }
     }
 }

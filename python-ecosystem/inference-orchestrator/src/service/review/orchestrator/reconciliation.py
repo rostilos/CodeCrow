@@ -554,72 +554,33 @@ def deduplicate_issues(issues: List[Any]) -> List[dict]:
         return []
 
     deduped: dict = {}
-
     for issue in issues:
-        if hasattr(issue, 'model_dump'):
-            data = issue.model_dump()
-        elif isinstance(issue, dict):
-            data = issue.copy()
-        else:
-            data = vars(issue).copy() if hasattr(issue, '__dict__') else {}
-
-        resolution = _resolution_text(data)
-        if resolution:
-            data['resolutionReason'] = resolution
-            data['resolutionExplanation'] = resolution
-
+        data = dict(_issue_payload(issue))
         fingerprint = compute_issue_fingerprint(data)
         existing = deduped.get(fingerprint)
-
-        if existing is None:
-            deduped[fingerprint] = data
-        else:
-            existing_version = existing.get('prVersion') or 0
-            current_version = data.get('prVersion') or 0
-            existing_closed = not _is_open_previous_issue(existing)
-            current_closed = not _is_open_previous_issue(data)
-
-            if current_version > existing_version:
-                # Current is newer
-                if existing_closed and not current_closed:
-                    # Preserve a terminal resolved/ignored status from older history.
-                    data['status'] = existing.get('status')
-                    resolution = _resolution_text(existing)
-                    data['resolutionReason'] = resolution
-                    data['resolutionExplanation'] = resolution
-                    data['resolvedInCommit'] = existing.get('resolvedInCommit') or existing.get('resolvedByCommit')
-                    data['resolvedInPrVersion'] = existing.get('resolvedInPrVersion')
-                deduped[fingerprint] = data
-            elif current_version == existing_version:
-                # Same version - prefer a terminal resolved/ignored record.
-                if current_closed and not existing_closed:
-                    deduped[fingerprint] = data
+        if existing and (existing.get("prVersion") or 0) > (data.get("prVersion") or 0):
+            existing, data = data, existing
+        if existing and not _is_open_previous_issue(existing) and _is_open_previous_issue(data):
+            for key in ("status", "resolvedDescription", "resolutionReason", "resolutionExplanation",
+                        "resolvedByCommit", "resolvedInCommit", "resolvedInPrVersion"):
+                data[key] = existing.get(key)
+        resolution = _resolution_text(data)
+        if resolution:
+            data["resolutionReason"] = data["resolutionExplanation"] = resolution
+        deduped[fingerprint] = data
 
     return list(deduped.values())
 
 
 def format_previous_issues_for_batch(issues: List[Any]) -> str:
-    """Format previous issues for inclusion in batch prompt.
-
-    Only OPEN (or legacy blank-status) issues belong in runtime analysis.
-    RESOLVED/IGNORED history remains in storage and is intentionally omitted so
-    it cannot prime the model to recreate an already-closed finding.
-    """
-    if not issues:
+    """Only OPEN IDs can be returned. Resolutions are file-local context for avoiding repeats."""
+    history = deduplicate_issues(issues)
+    open_issues = [i for i in history if _is_open_previous_issue(i)]
+    resolved = [i for i in history if _previous_issue_status(i) == "resolved"]
+    if not open_issues and not resolved:
         return ""
 
-    # Deduplicate issues to avoid confusing the LLM with duplicates
-    deduped_issues = deduplicate_issues(issues)
-
-    # Only OPEN and legacy blank statuses may be reconciled.
-    open_issues = [i for i in deduped_issues if _is_open_previous_issue(i)]
-    if not open_issues:
-        return ""
-
-    lines = ["=== PREVIOUS ISSUES HISTORY (check if resolved/persisting) ==="]
-    lines.append("Only OPEN issues are included; terminal history is excluded from runtime context.")
-    lines.append("")
-
+    lines = ["=== PREVIOUS ISSUES HISTORY ==="]
     if open_issues:
         lines.append("--- OPEN ISSUES (check if now fixed) ---")
         for data in open_issues:
@@ -636,13 +597,21 @@ def format_previous_issues_for_batch(issues: List[Any]) -> str:
             lines.append(f"  Issue: {reason}")
             lines.append("")
 
+    if resolved:
+        lines.append("--- RESOLVED (context only, never return these as findings or updates) ---")
+        for data in resolved:
+            lines.append(json.dumps({
+                "file": _normalized_file(data), "line": _line_number(data),
+                "side": data.get("anchorSide") or "HEAD", "title": data.get("title"),
+                "reason": data.get("reason"), "resolution": _resolution_text(data),
+            }, ensure_ascii=False))
+
     lines.append("INSTRUCTIONS:")
     lines.append("- For OPEN issues that are now FIXED: report with 'isResolved': true (boolean)")
     lines.append("- For OPEN issues still present: report with 'isResolved': false (boolean)")
-    lines.append("- RESOLVED and IGNORED history is intentionally absent; never recreate it")
     lines.append("- IMPORTANT: 'isResolved' MUST be a JSON boolean (true/false), not a string")
     lines.append("- BASE anchors identify regressions caused by a whole-file deletion. The missing head file or snippet is expected and does not prove resolution; preserve its old-line anchor until evidence proves the regression fixed.")
-    lines.append("- Preserve the 'id' field for all issues you report from previous issues")
+    lines.append("- Preserve the 'id' field for every OPEN issue you report")
     lines.append("- ⚠️ CRITICAL: DO NOT create a NEW issue (with a new ID or no ID) for a problem that is already covered by an OPEN previous issue. You MUST reuse the existing 'id'.")
     lines.append("=== END PREVIOUS ISSUES ===")
     return "\n".join(lines)
@@ -1304,6 +1273,45 @@ def deduplicate_cross_batch_issues(issues: List[CodeReviewIssue]) -> List[CodeRe
 
     return deduped
 
+def suppress_closed_duplicates(
+    candidates: List[CodeReviewIssue],
+    history: Sequence[Any],
+    candidate_ledger: Optional[CandidateEvidenceLedger] = None,
+) -> List[CodeReviewIssue]:
+    """Apply the same terminal history to file and cross-file candidates, including ID-less echoes."""
+    closed = defaultdict(list)
+    closed_ids = set()
+    open_ids = set()
+    for previous in history:
+        data = _issue_payload(previous)
+        if _is_open_previous_issue(data) and not data.get("isResolved"):
+            if data.get("id"):
+                open_ids.add(str(data["id"]))
+            continue
+        closed[_normalized_file(data)].append(data)
+        if data.get("id"):
+            closed_ids.add(str(data["id"]))
+
+    kept = []
+    for candidate in candidates:
+        data = _issue_payload(candidate)
+        issue_id = _issue_id(data)
+        if issue_id in closed_ids:
+            code = "terminal_history_id"
+        # Closing a superseded duplicate must leave the retained open ID intact.
+        elif issue_id not in open_ids and any(
+            issues_are_conservative_duplicates(data, previous)
+            for previous in closed.get(_normalized_file(data), ())
+        ):
+            code = "terminal_history_duplicate"
+        else:
+            kept.append(candidate)
+            continue
+        if candidate_ledger is not None:
+            candidate_ledger.reject(candidate, gate="reconciliation", code=code)
+    return kept
+
+
 async def reconcile_previous_issues(
     request,
     new_issues: List[CodeReviewIssue],
@@ -1325,30 +1333,12 @@ async def reconcile_previous_issues(
     # Current commit for resolution tracking
     current_commit = request.currentCommitHash or request.commitHash
 
-    # Get the delta diff content to check what files/lines changed
-    delta_diff = request.deltaDiff or ""
-
-    # Build a set of files that changed in the delta
-    changed_files_in_delta = set()
-    if processed_diff:
-        for f in processed_diff.files:
-            changed_files_in_delta.add(f.path)
-
-    # Build lookup of previous issues by ID for merging with LLM results
-    prev_issues_by_id = {}
-    closed_prev_ids = set()
-    for prev_issue in request.previousCodeAnalysisIssues:
-        if hasattr(prev_issue, 'model_dump'):
-            prev_data = prev_issue.model_dump()
-        else:
-            prev_data = prev_issue if isinstance(prev_issue, dict) else vars(prev_issue)
-        issue_id = prev_data.get('id')
-        if issue_id:
-            normalized_id = str(issue_id)
-            if _is_open_previous_issue(prev_data):
-                prev_issues_by_id[normalized_id] = prev_data
-            else:
-                closed_prev_ids.add(normalized_id)
+    history = [_issue_payload(issue) for issue in request.previousCodeAnalysisIssues]
+    new_issues = suppress_closed_duplicates(new_issues, history, candidate_ledger)
+    prev_issues_by_id = {
+        str(data["id"]): data for data in history
+        if data.get("id") and _is_open_previous_issue(data)
+    }
 
     reconciled_issues = []
     processed_prev_ids = set()  # Track which previous issues we've handled
@@ -1358,26 +1348,11 @@ async def reconcile_previous_issues(
         new_data = new_issue.model_dump() if hasattr(new_issue, 'model_dump') else new_issue
         issue_id = new_data.get('id')
 
-        if issue_id and str(issue_id) in closed_prev_ids:
-            logger.info(
-                "Ignoring model output for terminal previous issue %s",
-                issue_id,
-            )
-            if candidate_ledger is not None:
-                candidate_ledger.reject(
-                    new_issue,
-                    gate="reconciliation",
-                    code="terminal_history_id",
-                )
-            continue
-
         # If no ID provided, check if it's semantically similar to an OPEN previous issue
         if not issue_id:
             new_reason = new_data.get('reason', '')
             new_file = new_data.get('file', '')
             for prev_id, prev_data in prev_issues_by_id.items():
-                if prev_data.get('status', '').lower() == 'resolved':
-                    continue
                 if str(new_data.get("anchorSide") or "HEAD").upper() != str(prev_data.get("anchorSide") or "HEAD").upper():
                     continue
                 prev_file = prev_data.get('file') or prev_data.get('filePath') or ''
@@ -1486,12 +1461,7 @@ async def reconcile_previous_issues(
             reconciled_issues.append(new_issue)
 
     # Process remaining previous issues not handled by LLM
-    for prev_issue in request.previousCodeAnalysisIssues:
-        if hasattr(prev_issue, 'model_dump'):
-            prev_data = prev_issue.model_dump()
-        else:
-            prev_data = prev_issue if isinstance(prev_issue, dict) else vars(prev_issue)
-
+    for prev_data in history:
         if not _is_open_previous_issue(prev_data):
             continue
 
@@ -1500,19 +1470,6 @@ async def reconcile_previous_issues(
             continue  # Already handled above
 
         file_path = prev_data.get('file', prev_data.get('filePath', ''))
-
-        # Check if this issue was already found in new issues (by file+line)
-        already_reported = False
-        for new_issue in new_issues:
-            new_data = new_issue.model_dump() if hasattr(new_issue, 'model_dump') else new_issue
-            if (new_data.get('file') == file_path and
-                str(new_data.get("anchorSide") or "HEAD").upper() == str(prev_data.get("anchorSide") or "HEAD").upper() and
-                str(new_data.get('line')) == str(prev_data.get('line', prev_data.get('lineNumber')))):
-                already_reported = True
-                break
-
-        if already_reported:
-            continue
 
         # Preserve unhandled OPEN history so it remains active until explicitly
         # matched and resolved. Terminal history was skipped above.

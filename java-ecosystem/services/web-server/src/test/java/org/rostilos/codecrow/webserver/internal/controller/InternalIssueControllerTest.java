@@ -25,7 +25,7 @@ class InternalIssueControllerTest {
         InternalIssueController controller = new InternalIssueController(analysisService);
         List<CodeAnalysisIssue> persistedIssues = issues(247);
         when(analysisService.findIssues(17L, "main", "8087", "HIGH", "SECURITY", 0))
-                .thenReturn(persistedIssues);
+                .thenReturn(persistedIssues.stream().map(IssueDTO::fromEntity).toList());
 
         ResponseEntity<List<IssueDTO>> response = controller.searchIssues(
                 17L, "HIGH", "SECURITY", "main", "8087");

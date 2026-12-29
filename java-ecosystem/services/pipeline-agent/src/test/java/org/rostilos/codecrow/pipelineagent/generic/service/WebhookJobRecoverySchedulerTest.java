@@ -115,17 +115,37 @@ class WebhookJobRecoverySchedulerTest {
                 any(), any(), any(), any(), any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = JobType.class, names = {"ANALYZE_COMMAND", "REVIEW_COMMAND"})
+    void interruptedPrCommandFailsOnceWithoutRedispatch(JobType type) {
+        var command = new Job();
+        org.springframework.test.util.ReflectionTestUtils.setField(command, "id", 15L);
+        command.setJobType(type);
+        command.setTriggerSource(org.rostilos.codecrow.core.model.job.JobTriggerSource.WEBHOOK);
+        when(jobService.findRecoverableWebhookJobs(any(), eq(50))).thenReturn(List.of(command));
+        when(jobService.findAbandonedWebhookJobs(any(), eq(20))).thenReturn(List.of(command));
+        when(jobService.failAbandonedWebhookJob(eq(15L), any())).thenReturn(true, false);
+
+        scheduler.recoverAcceptedJobs();
+        scheduler.recoverAcceptedJobs();
+
+        verify(jobService).warn(eq(command), eq("recovery"), any());
+        verify(jobService, never()).claimRecoverableWebhookJob(eq(15L), any());
+        verify(jobService, never()).findWebhookDispatchPayload(15L);
+        org.mockito.Mockito.verifyNoInteractions(handlerFactory, asyncProcessor);
+    }
+
     @Test
     void neverClaimsAbandonedRunningRagChildren() {
         Job indexBuild = mock(Job.class);
         when(indexBuild.getId()).thenReturn(14L);
         when(indexBuild.getJobType()).thenReturn(JobType.REPOSITORY_INDEX_BUILD);
-        when(jobService.findAbandonedRunningWebhookJobs(any(), eq(20)))
+        when(jobService.findAbandonedWebhookJobs(any(), eq(20)))
                 .thenReturn(List.of(indexBuild));
 
         scheduler.recoverAcceptedJobs();
 
-        verify(jobService, never()).failAbandonedRunningWebhookJob(eq(14L), any());
+        verify(jobService, never()).failAbandonedWebhookJob(eq(14L), any());
         verify(jobService, never()).findWebhookDispatchPayload(14L);
         verify(asyncProcessor, never()).processWebhookAsync(
                 any(), any(), any(), any(), any());

@@ -21,9 +21,8 @@ import java.util.*;
  * <p>
  * <h3>De-duplication identities</h3>
  * <ol>
- *   <li><b>Exact narrative identity</b> — same normalized title and complete
- *       root-cause reason in the same file. Category, severity, and a stale line
- *       anchor do not make the same finding independent.</li>
+ *   <li><b>Exact narrative identity</b> — same complete explanation in one file
+ *       with a matching title or line. Short explanations require both.</li>
  *   <li><b>Issue fingerprint</b> — exact match on
  *       {@link org.rostilos.codecrow.core.util.tracking.IssueFingerprint}
  *       (category + anchored line-content hash + normalized title).</li>
@@ -111,7 +110,7 @@ public class IssueDeduplicationService {
 
             // Exact root narrative catches duplicated history/current output even
             // when line anchors and classifications drifted before ingestion.
-            active = exactNarrativeDedup(active, filePath);
+            active = exactNarrativeDedup(active);
 
             // Exact category-aware identity.
             active = fingerprintDedup(active, filePath);
@@ -140,63 +139,23 @@ public class IssueDeduplicationService {
 
     // ── Tier 1: complete root-narrative identity ─────────────────────────
 
-    private List<CodeAnalysisIssue> exactNarrativeDedup(
-            List<CodeAnalysisIssue> issues,
-            String filePath
-    ) {
+    private List<CodeAnalysisIssue> exactNarrativeDedup(List<CodeAnalysisIssue> issues) {
         if (issues.size() < 2) {
             return issues;
         }
 
-        Map<String, CodeAnalysisIssue> byNarrative = new LinkedHashMap<>();
-        int noIdentityOrdinal = 0;
-        int duplicateCount = 0;
-        for (CodeAnalysisIssue issue : issues) {
-            String title = normalizeNarrative(issue.getTitle());
-            String reason = normalizeNarrative(rootReason(issue.getReason()));
-            // Short boilerplate (for example "same issue" / "test reason") is
-            // not a safe root identity. The inference tier handles ambiguous
-            // prose; this ingestion fallback requires a complete explanation.
-            if (title.isBlank() || reason.length() < 40) {
-                byNarrative.put("__no_narrative_" + noIdentityOrdinal++, issue);
-                continue;
+        var groups = AnchoredIssueIdentity.groupByIdentity(issues, AnchoredIssueIdentity::narratives);
+        List<CodeAnalysisIssue> result = new ArrayList<>(groups.size());
+        for (var group : groups) {
+            var winner = group.get(0);
+            for (int i = 1; i < group.size(); i++) {
+                var previous = winner;
+                winner = pickBest(previous, group.get(i));
+                preserveAdditionalNarrativeLocation(winner, previous, group.get(i));
             }
-
-            String identity = title + "\u0000" + reason;
-            CodeAnalysisIssue existing = byNarrative.get(identity);
-            if (existing == null) {
-                byNarrative.put(identity, issue);
-                continue;
-            }
-
-            CodeAnalysisIssue winner = pickBest(existing, issue);
-            preserveAdditionalNarrativeLocation(winner, existing, issue);
-            byNarrative.put(identity, winner);
-            duplicateCount++;
+            result.add(winner);
         }
-
-        if (duplicateCount > 0) {
-            log.debug("Exact-narrative dedup: removed {} in {}", duplicateCount, filePath);
-        }
-        return new ArrayList<>(byNarrative.values());
-    }
-
-    private String normalizeNarrative(String value) {
-        if (value == null) {
-            return "";
-        }
-        return value.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
-    }
-
-    private String rootReason(String reason) {
-        if (reason == null || reason.isBlank()) {
-            return "";
-        }
-        return Arrays.stream(reason.split("\\R"))
-                .filter(line -> !line.strip().toLowerCase(Locale.ROOT).startsWith("also affects:"))
-                .reduce((left, right) -> left + "\n" + right)
-                .orElse("")
-                .strip();
+        return result;
     }
 
     private void preserveAdditionalNarrativeLocation(
@@ -212,7 +171,7 @@ public class IssueDeduplicationService {
 
         String primary = issueLocation(winner);
         locations.remove(primary);
-        String baseReason = rootReason(winner.getReason());
+        String baseReason = AnchoredIssueIdentity.rootReason(winner.getReason());
         winner.setReason(locations.isEmpty()
                 ? baseReason
                 : baseReason + "\n\nAlso affects: " + String.join(", ", locations));
@@ -368,6 +327,9 @@ public class IssueDeduplicationService {
     }
 
     private void promoteMergedMetadata(CodeAnalysisIssue winner, CodeAnalysisIssue loser) {
+        if (winner.getTrackedFromIssueId() == null) {
+            winner.setTrackedFromIssueId(loser.getTrackedFromIssueId());
+        }
         if (severityRank(loser.getSeverity()) > severityRank(winner.getSeverity())) {
             winner.setSeverity(loser.getSeverity());
         }

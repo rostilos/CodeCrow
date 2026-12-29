@@ -5,14 +5,18 @@ import okhttp3.*;
 import okio.Buffer;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
+import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.model.vcs.VcsRepoInfo;
 import org.rostilos.codecrow.core.persistence.repository.vcs.VcsRepoBindingRepository;
 import org.rostilos.codecrow.pipelineagent.bitbucket.service.BitbucketReportingService;
 import org.rostilos.codecrow.pipelineagent.github.service.GitHubReportingService;
 import org.rostilos.codecrow.vcsclient.VcsClientProvider;
+import org.rostilos.codecrow.vcsclient.bitbucket.model.report.AnalysisSummary;
 import org.rostilos.codecrow.vcsclient.bitbucket.service.ReportGenerator;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -83,6 +87,10 @@ class ReviewSummaryReplacementTest {
         final boolean github;
         final String marker, updateMethod;
         final Object service;
+        final ReportGenerator reports = mock(ReportGenerator.class);
+        final Project project = mock(Project.class);
+        final CodeAnalysis analysis = new CodeAnalysis();
+        final AnalysisSummary summary = mock(AnalysisSummary.class);
         final VcsRepoInfo repository = mock(VcsRepoInfo.class);
         final OkHttpClient http;
         boolean loseResponse, failRead;
@@ -97,12 +105,17 @@ class ReviewSummaryReplacementTest {
             comments.put(30L, github ? marker + "\nduplicate" : "[Codecrow AI Summarize]\nduplicate");
             comments.put(700L, "<!-- codecrow-review-checks -->\nDependency summary");
             when(repository.getRepoWorkspace()).thenReturn("owner"); when(repository.getRepoSlug()).thenReturn("repo");
-            var reports = mock(ReportGenerator.class); var clients = mock(VcsClientProvider.class);
+            var clients = mock(VcsClientProvider.class);
             var bindings = mock(VcsRepoBindingRepository.class);
             service = github ? new GitHubReportingService(reports, clients, bindings)
                     : new BitbucketReportingService(reports, clients, bindings);
             http = new OkHttpClient.Builder().addInterceptor(chain -> {
                 Request request = chain.request(); String body = "{}";
+                if (request.url().encodedPath().contains("/reports/")) {
+                    // Code Insights is separate from the PR comment inventory.
+                    return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+                }
                 if (request.method().equals("GET")) {
                     if (failRead) throw new IOException("listing unavailable");
                     int page = Optional.ofNullable(request.url().queryParameter("page")).map(Integer::parseInt).orElse(1);
@@ -133,10 +146,22 @@ class ReviewSummaryReplacementTest {
                 return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                         .body(ResponseBody.create(body, MediaType.get("application/json"))).build();
             }).build();
+            when(project.getEffectiveVcsRepoInfo()).thenReturn(repository);
+            when(clients.getHttpClient(any())).thenReturn(http);
+            when(reports.createAnalysisSummary(analysis, 77L)).thenReturn(summary);
+            analysis.setCommitHash("head");
         }
         void publish(String markdown, String placeholder) {
-            ReflectionTestUtils.invokeMethod(service, github ? "postSummaryComment" : "postOrUpdateComment",
-                    http, repository, 42L, markdown, placeholder);
+            if (github) {
+                ReflectionTestUtils.invokeMethod(service, "postSummaryComment", http, repository, 42L, markdown, placeholder);
+                return;
+            }
+            when(reports.createMarkdownSummary(analysis, summary)).thenReturn(markdown);
+            try {
+                ((BitbucketReportingService) service).postAnalysisResults(analysis, project, 42L, 77L, placeholder);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
     }
 }

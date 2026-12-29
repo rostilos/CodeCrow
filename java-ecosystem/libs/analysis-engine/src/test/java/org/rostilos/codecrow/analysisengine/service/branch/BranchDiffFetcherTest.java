@@ -77,7 +77,7 @@ class BranchDiffFetcherTest {
         @Test
         void withPrNumber_shouldUsePrDiff() throws IOException {
             BranchProcessRequest request = makeRequest("main", "abc123");
-            when(client.getPullRequestDiff("ws", "repo", 42L))
+            when(client.getMergedPullRequestDiff("ws", "repo", 42L, null, "abc123"))
                     .thenReturn("pr diff");
 
             String diff = fetcher.fetchDiff(request, null, CommitRangeContext.firstAnalysis("abc123"),
@@ -90,7 +90,7 @@ class BranchDiffFetcherTest {
         @Test
         void prDiffEmpty_shouldFallBackToCommitDiff() throws IOException {
             BranchProcessRequest request = makeRequest("main", "abc123");
-            when(client.getPullRequestDiff("ws", "repo", 42L))
+            when(client.getMergedPullRequestDiff("ws", "repo", 42L, null, "abc123"))
                     .thenReturn("");
             when(client.getCommitDiff("ws", "repo", "abc123"))
                     .thenReturn("commit diff");
@@ -104,7 +104,7 @@ class BranchDiffFetcherTest {
         @Test
         void prDiffThrows_shouldFallBackToCommitDiff() throws IOException {
             BranchProcessRequest request = makeRequest("main", "abc123");
-            when(client.getPullRequestDiff("ws", "repo", 42L))
+            when(client.getMergedPullRequestDiff("ws", "repo", 42L, null, "abc123"))
                     .thenThrow(new IOException("network error"));
             when(client.getCommitDiff("ws", "repo", "abc123"))
                     .thenReturn("commit diff");
@@ -133,7 +133,7 @@ class BranchDiffFetcherTest {
         void withPrNumber_shouldUsePrDiff() throws IOException {
             BranchProcessRequest request = makeRequest("main", "new-head");
             CommitRangeContext ctx = new CommitRangeContext(List.of("new-head"), "old-head", false);
-            when(client.getPullRequestDiff("ws", "repo", 42L))
+            when(client.getMergedPullRequestDiff("ws", "repo", 42L, "prev-success", "new-head"))
                     .thenReturn("pr diff");
 
             String diff = fetcher.fetchDiff(request, existingBranch, ctx,
@@ -189,6 +189,30 @@ class BranchDiffFetcherTest {
                     client, vcsRepoInfo, null, List.of("c1", "c2"));
 
             assertThat(diff).contains("diff1").contains("diff2");
+        }
+
+        @Test
+        void failedCommitDoesNotTurnAnIncompleteRangeIntoASuccessfulReview() throws IOException {
+            var commits = List.of("c1", "new-head");
+            var ctx = new CommitRangeContext(commits, "prev-success", false);
+            when(client.getCommitRangeDiff("ws", "repo", "prev-success", "new-head"))
+                    .thenThrow(new IOException("range unavailable"));
+            when(client.getCommitDiff("ws", "repo", "c1")).thenReturn("first");
+            when(client.getCommitDiff("ws", "repo", "new-head")).thenThrow(new IOException("missing patch"));
+            assertThatThrownBy(() -> fetcher.fetchDiff(makeRequest("main", "new-head"), existingBranch,
+                    ctx, client, vcsRepoInfo, null, commits)).isInstanceOf(IOException.class).hasMessage("missing patch");
+            verify(client, times(1)).getCommitDiff("ws", "repo", "new-head");
+        }
+
+        @Test
+        void rangeLargerThanTheFallbackBudgetDoesNotAcceptAPrefix() throws IOException {
+            var commits = java.util.stream.IntStream.range(0, 51).mapToObj(i -> "commit-" + i).toList();
+            var ctx = new CommitRangeContext(commits, "prev-success", false);
+            when(client.getCommitRangeDiff("ws", "repo", "prev-success", "new-head"))
+                    .thenThrow(new IOException("range unavailable"));
+            assertThatThrownBy(() -> fetcher.fetchDiff(makeRequest("main", "new-head"), existingBranch,
+                    ctx, client, vcsRepoInfo, null, commits)).isInstanceOf(IOException.class);
+            verify(client, never()).getCommitDiff(anyString(), anyString(), anyString());
         }
 
         @Test

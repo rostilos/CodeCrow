@@ -6,6 +6,11 @@ import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.branch.BranchIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.*;
 import org.rostilos.codecrow.core.model.pullrequest.PullRequest;
+import org.rostilos.codecrow.core.model.qualitygate.*;
+import org.rostilos.codecrow.core.model.reviewcheck.ReviewCheckFinding;
+import org.rostilos.codecrow.core.model.reviewcheck.ReviewCheckResult;
+import org.rostilos.codecrow.core.persistence.repository.qualitygate.QualityGateRepository;
+import org.rostilos.codecrow.core.persistence.repository.reviewcheck.ReviewCheckResultRepository;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchRepository;
 import org.rostilos.codecrow.core.persistence.repository.branch.BranchIssueRepository;
 import org.rostilos.codecrow.core.persistence.repository.pullrequest.PullRequestRepository;
@@ -14,17 +19,41 @@ import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalys
 import org.rostilos.codecrow.core.persistence.repository.project.ProjectRepository;
 import org.rostilos.codecrow.core.persistence.repository.workspace.WorkspaceRepository;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
+import org.rostilos.codecrow.webserver.analysis.dto.request.IssueStatusUpdateRequest;
+import org.rostilos.codecrow.webserver.analysis.service.AnalysisService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static org.awaitility.Awaitility.await;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.*;
 
+@org.springframework.test.context.TestPropertySource(properties =
+        "spring.jpa.properties.hibernate.session_factory.statement_inspector=org.rostilos.codecrow.webserver.ProjectAnalyticsControllerIT$Queries")
 class ProjectAnalyticsControllerIT extends BaseWebServerIT {
+    public static class Queries implements org.hibernate.resource.jdbc.spi.StatementInspector {
+        private static volatile List<String> recorded;
+        public String inspect(String sql) {
+            var statements = recorded;
+            if (statements != null) statements.add(sql.toLowerCase(java.util.Locale.ROOT));
+            return sql;
+        }
+    }
+
+    @Autowired private TransactionTemplate transactions;
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private AnalysisService statusService;
+    @Autowired private QualityGateRepository gates;
+    @Autowired private ReviewCheckResultRepository checks;
     @Autowired private WorkspaceRepository workspaceRepository;
     @Autowired private ProjectRepository projectRepository;
     @Autowired private CodeAnalysisRepository analysisRepository;
@@ -55,6 +84,200 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
         partial.getIssues().get(2).setResolved(true);
         partial.updateIssueCounts();
         partial = analysisRepository.saveAndFlush(partial);
+    }
+
+    @Test
+    void bothBulkEndpointsRequireIssueIdsButAllowAnEmptySelection() {
+        for (String url : List.of(base + "/issues/bulk-status",
+                "/api/review-history/project/mixed/pull-requests/branches/issues/bulk-status")) {
+            for (String body : List.of("{\"isResolved\":true}", "{\"issueIds\":null,\"isResolved\":true}")) {
+                authenticatedRequest("reviewer").body(body).put(url).then().statusCode(400)
+                        .body("issueIds", not(emptyOrNullString()));
+            }
+            authenticatedRequest("reviewer").body("{\"issueIds\":[],\"isResolved\":true}").put(url)
+                    .then().statusCode(200).body("successCount", equalTo(0)).body("failureCount", equalTo(0));
+        }
+    }
+
+    @Test
+    void concurrentReopenReadsTheVersionCommittedByTheFirstStatusEdit() throws Exception {
+        Long id = completed.getIssues().get(0).getId();
+        var pending = transactions.execute(status -> {
+            statusService.updateIssueStatus(project, id, new IssueStatusUpdateRequest(true, "First edit"));
+            var owner = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+            var second = CompletableFuture.supplyAsync(() -> authenticatedRequest("reviewer")
+                    .body(java.util.Map.of("issueIds", List.of(id), "isResolved", false))
+                    .put(base + "/issues/bulk-status"));
+            // Commit only after PostgreSQL confirms the other request is waiting on this transaction.
+            await().atMost(10, TimeUnit.SECONDS).until(() -> jdbc.queryForObject(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))",
+                    Boolean.class, owner));
+            return second;
+        });
+        pending.get(10, TimeUnit.SECONDS).then().statusCode(200).body("successCount", equalTo(1));
+        var saved = analysisRepository.findByIdWithIssues(completed.getId()).orElseThrow();
+        assertThat(saved.getIssues().get(0).getManualStatusResolved()).isFalse();
+        assertThat(saved.getResolvedCount()).isZero();
+        assertThat(saved.getHighSeverityCount()).isOne();
+    }
+
+    @Test
+    void bulkStatusTouchesOneAnalysisOnceWithoutReadingOrWritingItsChangePayload() {
+        assignSecurityGate();
+        var severities = new IssueSeverity[13];
+        java.util.Arrays.fill(severities, IssueSeverity.MEDIUM);
+        severities[0] = IssueSeverity.HIGH;
+        severities[2] = IssueSeverity.LOW;
+        var report = analysis(project, AnalysisStatus.ACCEPTED, 269L, 1, "main", 0, severities);
+        report.getIssues().stream().skip(4).forEach(i -> i.setResolved(true));
+        report.updateIssueCounts();
+        String payload = "x".repeat(2_000_000);
+        report.setPrChangeSummaryPayload(payload);
+        analysisRepository.saveAndFlush(report);
+        var ids = report.getIssues().stream().limit(3).map(CodeAnalysisIssue::getId).toList();
+        var sql = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        Queries.recorded = sql;
+        try {
+            authenticatedRequest("reviewer").body(java.util.Map.of("issueIds", ids, "isResolved", true, "comment", "Verified"))
+                    .put(base + "/issues/bulk-status").then().statusCode(200)
+                    .body("successCount", equalTo(3)).body("failureCount", equalTo(0))
+                    .body("failedIds", empty()).body("newStatus", equalTo("resolved"));
+        } finally {
+            Queries.recorded = null;
+        }
+        var saved = analysisRepository.findByIdWithIssues(report.getId()).orElseThrow();
+        assertThat(saved.getPrChangeSummaryPayload()).isEqualTo(payload);
+        assertThat(saved.getTotalIssues()).isOne();
+        assertThat(saved.getMediumSeverityCount()).isOne();
+        assertThat(saved.getResolvedCount()).isEqualTo(12);
+        assertThat(saved.getAnalysisResult()).isEqualTo(AnalysisResult.FAILED);
+        assertThat(saved.getIssues()).filteredOn(i -> ids.contains(i.getId())).hasSize(3).allSatisfy(i -> {
+            assertThat(i.isResolved()).isTrue();
+            assertThat(i.getManualStatusResolved()).isTrue();
+            assertThat(i.getResolvedDescription()).isEqualTo("Verified");
+        });
+        long payloadStatements = sql.stream().filter(q -> q.contains("pr_change_summary_payload")).count();
+        long writes = sql.stream().filter(q -> q.startsWith("update code_analysis ")).count();
+        long checkQueries = sql.stream().filter(q -> q.contains("from review_check_")).count();
+        System.out.printf("Bulk status SQL (3 of 13): payload statements=%d, parent updates=%d, check queries=%d%n",
+                payloadStatements, writes, checkQueries);
+        assertThat(payloadStatements).isZero();
+        assertThat(writes).isOne();
+        assertThat(checkQueries).isOne();
+    }
+
+    private void assignSecurityGate() {
+        var gate = new QualityGate();
+        gate.setWorkspace(project.getWorkspace());
+        gate.setName("Security checks");
+        var condition = new QualityGateCondition();
+        condition.setMetric(QualityGateMetric.ISSUES_BY_CATEGORY);
+        condition.setCategory(IssueCategory.SECURITY);
+        condition.setComparator(QualityGateComparator.GREATER_THAN);
+        condition.setThresholdValue(0);
+        gate.addCondition(condition);
+        project.setQualityGate(gates.saveAndFlush(gate));
+        projectRepository.saveAndFlush(project);
+    }
+
+    @Test
+    void manualStatusUpdatesLinkedBranchesAndCountsReviewChecksOnlyForTheGate() {
+        assignSecurityGate();
+        var other = analysis(createProject("other"), AnalysisStatus.ACCEPTED, 42L, 1, "main", 0, IssueSeverity.HIGH);
+        Long foreign = other.getIssues().get(0).getId();
+        var check = new ReviewCheckResult();
+        check.setAnalysis(completed);
+        check.setCheckId("audit");
+        check.setComplete(true);
+        var finding = new ReviewCheckFinding();
+        finding.setFindingKey("security");
+        finding.setFilePath("file.java");
+        finding.setSeverity(IssueSeverity.HIGH);
+        finding.setIssueCategory(IssueCategory.SECURITY);
+        check.addFinding(finding);
+        checks.saveAndFlush(check);
+
+        var main = branch(project, "main");
+        var issue = completed.getIssues().get(0);
+        var copy = branchIssueRepository.saveAndFlush(BranchIssue.fromCodeAnalysisIssue(issue, main));
+        branchIssue(main, "other.java", IssueSeverity.LOW, null, false);
+        authenticatedRequest("reviewer").body(java.util.Map.of("issueIds",
+                        List.of(issue.getId(), partial.getIssues().get(0).getId(), foreign, -1L), "isResolved", true, "comment", "Done"))
+                .put(base + "/issues/bulk-status").then().statusCode(200).body("successCount", equalTo(2))
+                .body("failureCount", equalTo(2)).body("failedIds", contains(foreign.intValue(), -1));
+        assertThat(analysisRepository.findById(other.getId()).orElseThrow().getResolvedCount()).isZero();
+        var saved = analysisRepository.findById(completed.getId()).orElseThrow();
+        assertThat(saved.getAnalysisResult()).isEqualTo(AnalysisResult.FAILED);
+        assertThat(saved.getTotalIssues()).isZero();
+        assertThat(saved.getResolvedCount()).isOne();
+        assertThat(analysisRepository.findById(partial.getId()).orElseThrow().getAnalysisResult()).isEqualTo(AnalysisResult.SKIPPED);
+        assertThat(branchIssueRepository.findById(copy.getId()).orElseThrow().getResolvedDescription()).isEqualTo("Done");
+        var branch = branchRepository.findById(main.getId()).orElseThrow();
+        assertThat(branch.getResolvedCount()).isOne();
+        assertThat(branch.getLowSeverityCount()).isOne();
+        assertThat(branch.getTotalIssues()).isOne();
+
+        authenticatedRequest("reviewer").body(java.util.Map.of("isResolved", false))
+                .put(base + "/issues/" + issue.getId() + "/status").then().statusCode(200)
+                .body("totalIssues", equalTo(1)).body("resolvedCount", equalTo(0)).body("newStatus", equalTo("open"));
+        var reopened = branchIssueRepository.findById(copy.getId()).orElseThrow();
+        assertThat(reopened.isResolved()).isFalse();
+        assertThat(reopened.getResolvedDescription()).isNull();
+        assertThat(branchRepository.findById(main.getId()).orElseThrow().getTotalIssues()).isEqualTo(2);
+    }
+
+    @Test
+    void branchStatusAndPagedSearchStayLocalToTheProjectAndLeaveTheOriginOpen() {
+        var main = branch(project, "main");
+        var issue = completed.getIssues().get(0);
+        var copy = branchIssueRepository.saveAndFlush(BranchIssue.fromCodeAnalysisIssue(issue, main));
+        branchIssue(main, "other.java", IssueSeverity.LOW, null, false);
+        var other = createProject("other");
+        var otherReport = analysis(other, AnalysisStatus.ACCEPTED, 42L, 1, "main", 0, IssueSeverity.HIGH);
+        var foreign = branchIssueRepository.saveAndFlush(BranchIssue.fromCodeAnalysisIssue(
+                otherReport.getIssues().get(0), branch(other, "main")));
+        String url = "/api/review-history/project/mixed/pull-requests/branches/issues";
+        authenticatedRequest("reviewer").queryParam("branchName", "main").queryParam("pageSize", 1)
+                .queryParam("page", 2).get(url).then().statusCode(200).body("total", equalTo(2))
+                .body("issues.id", contains(copy.getId().toString()));
+        authenticatedRequest("reviewer").body(java.util.Map.of(
+                        "issueIds", List.of(copy.getId(), foreign.getId()), "isResolved", true))
+                .put(url + "/bulk-status").then().statusCode(200).body("successCount", equalTo(1))
+                .body("failedIds", contains(foreign.getId().intValue()));
+        authenticatedRequest("reviewer").queryParam("branchName", "main").queryParam("status", "resolved")
+                .queryParam("severity", "high").queryParam("category", "SECURITY").queryParam("filePath", "COMPLETED")
+                .queryParam("dateFrom", "2020-01-01").get(url).then().statusCode(200)
+                .body("total", equalTo(1)).body("issues.id", contains(copy.getId().toString()));
+        assertThat(analysisRepository.findByIdWithIssues(completed.getId()).orElseThrow()
+                .getIssues().get(0).isResolved()).isFalse();
+        assertThat(branchIssueRepository.findById(foreign.getId()).orElseThrow().isResolved()).isFalse();
+        authenticatedRequest("reviewer").body(java.util.Map.of("isResolved", false))
+                .put(url + "/" + copy.getId() + "/status").then().statusCode(200)
+                .body("totalIssues", equalTo(2)).body("resolvedCount", equalTo(0));
+    }
+
+    @Test
+    void prSelectorDoesNotReadChangePayloads() {
+        pullRequestRepository.saveAndFlush(pullRequest(project, 42L, "main", "feature"));
+        completed.setPrChangeSummaryPayload("x".repeat(2_000_000));
+        analysisRepository.saveAndFlush(completed);
+        var sql = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        Queries.recorded = sql;
+        try {
+            authenticatedRequest("reviewer").get("/api/review-history/project/mixed/pull-requests?page=1&pageSize=50")
+                    .then().statusCode(200).body("content[0].highSeverityCount", equalTo(1));
+            String url = "/api/review-history/project/mixed/analysis/issues";
+            authenticatedRequest("reviewer").get(url + "?pullRequestId=42&prVersion=1")
+                    .then().statusCode(200).body("issues[0].commitHash", equalTo(completed.getCommitHash()))
+                    .body("analysisSummary", equalTo(completed.getComment()));
+            authenticatedRequest("reviewer").get(url + "?branch=main&severity=critical&type=security")
+                    .then().statusCode(200).body("issues", hasSize(1)).body("issues[0].branch", equalTo("main"));
+            authenticatedRequest("reviewer").get(url + "/" + completed.getIssues().get(0).getId())
+                    .then().statusCode(200).body("analysisId", equalTo(completed.getId().intValue()));
+        } finally {
+            Queries.recorded = null;
+        }
+        assertThat(sql).isNotEmpty().noneMatch(q -> q.contains("pr_change_summary_payload"));
     }
 
     @Test
@@ -194,8 +417,10 @@ class ProjectAnalyticsControllerIT extends BaseWebServerIT {
                 .get("/api/review-history/project/mixed/analysis/issues").then().statusCode(200)
                 .body("availableVersions", contains(1)).body("partialVersions", contains(1))
                 .body("analysisStatus", equalTo("PARTIAL")).body("issues", hasSize(1));
-        assertThat(analysisRepository.findLatestAnalysisForPrNumbers(project.getId(), List.of(42L)))
-                .extracting(CodeAnalysis::getId).containsExactly(completed.getId());
+        pullRequestRepository.saveAndFlush(pullRequest(project, 42L, "main", "feature"));
+        authenticatedRequest("reviewer").get("/api/review-history/project/mixed/pull-requests")
+                .then().statusCode(200).body("content[0].highSeverityCount", equalTo(1))
+                .body("content[0].totalIssues", equalTo(1));
         assertThat(codeAnalysisService.getMaxAnalysisPrVersion(project.getId(), 42L)).isEqualTo(2);
     }
 

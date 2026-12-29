@@ -112,7 +112,7 @@ public class ReviewCheckService {
                 current.add(retained);
             });
             results.save(analysis, current);
-            analyses.saveAnalysis(analysis);
+            analyses.refreshSavedAnalysis(analysis, List.of());
         } catch (Exception unavailable) {
             diagnostic(events, null, "review-checks", "unavailable: optional check results could not be loaded or saved; core review continues");
         }
@@ -121,7 +121,7 @@ public class ReviewCheckService {
     public void copy(CodeAnalysis source, CodeAnalysis target, Consumer<Map<String, Object>> events) {
         try {
             if (results.findForAnalysis(target).isEmpty()) results.copyForAnalysis(source, target);
-            analyses.saveAnalysis(target);
+            analyses.refreshSavedAnalysis(target, List.of());
         } catch (Exception unavailable) {
             diagnostic(events, null, "review-checks", "unavailable: cached check results could not be copied; core review continues");
         }

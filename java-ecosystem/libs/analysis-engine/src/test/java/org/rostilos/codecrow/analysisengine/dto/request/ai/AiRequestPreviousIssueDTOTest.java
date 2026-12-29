@@ -135,9 +135,6 @@ class AiRequestPreviousIssueDTOTest {
             when(issue.getFilePath()).thenReturn("src/Main.java");
             when(issue.getLineNumber()).thenReturn(50);
             when(issue.isResolved()).thenReturn(false);
-            when(issue.getResolvedDescription()).thenReturn(null);
-            when(issue.getResolvedCommitHash()).thenReturn(null);
-            when(issue.getResolvedAnalysisId()).thenReturn(null);
 
             AiRequestPreviousIssueDTO dto = AiRequestPreviousIssueDTO.fromEntity(issue);
 

@@ -184,7 +184,7 @@ public class BranchAnalysisProcessor {
 					project.getId(), request.getTargetBranchName(),
 					request.getSourcePrNumber(), consumer);
 		}
-		refreshMergedBranchHead(project, request);
+		resolveBranchHead(project, request);
 
 		Optional<String> lockKey = analysisLockService.acquireLockWithWait(
 				project, request.getTargetBranchName(), AnalysisLockType.BRANCH_ANALYSIS,
@@ -451,12 +451,14 @@ public class BranchAnalysisProcessor {
                     reconciliationPaths, project, request, branchFileSnapshot);
             Set<String> existingFiles = prepared.existingFiles();
             String committedDiff = rawDiff;
-            Long sourcePr = prNumber;
+            Long sourcePr = mergedPrNumbers.size() == 1 ? mergedPrNumbers.iterator().next() : prNumber;
             Branch branch = analysisLockService.withOwnedLocks(List.of(lockKey.get()), () -> {
                 Branch current = branchRepository.findByProjectIdAndBranchName(
                         project.getId(), request.getTargetBranchName()).orElse(null);
                 boolean newRevision = current == null || !Objects.equals(current.getCommitHash(), request.getCommitHash());
                 Branch saved = branchFileOperationsService.createOrUpdateProjectBranch(project, request, current);
+                // Imported findings already have post-merge coordinates.
+                branchIssueReconciliationService.reconcileIssueLineNumbers(committedDiff, changedFiles, saved);
                 if (mergedPrNumbers.size() > 1) {
                     branchIssueMappingService.mapCodeAnalysisIssuesToBranch(
                             changedFiles, existingFiles, saved, project, mergedPrNumbers);
@@ -464,7 +466,6 @@ public class BranchAnalysisProcessor {
                     branchIssueMappingService.mapCodeAnalysisIssuesToBranch(
                             changedFiles, existingFiles, saved, project, sourcePr);
                 }
-                branchIssueReconciliationService.reconcileIssueLineNumbers(committedDiff, changedFiles, saved);
                 branchFileOperationsService.persistPreparedFiles(saved, project, request, prepared);
                 branchIssueReconciliationService.verifyIssueLineNumbersWithSnippets(prepared.contents().keySet(), project, saved);
                 Branch refreshed = refreshAndSaveIssueCounts(saved);
@@ -748,23 +749,32 @@ public class BranchAnalysisProcessor {
 		}
 	}
 
-	private void refreshMergedBranchHead(Project project, BranchProcessRequest request) {
-		if (request.getSourcePrNumber() == null) {
+	private void resolveBranchHead(Project project, BranchProcessRequest request) {
+		boolean directPush = request.getSourcePrNumber() == null;
+		String revision = request.getCommitHash();
+		if (directPush && (revision == null || !revision.matches("(?i)[a-f0-9]{7,39}"))) {
 			return;
 		}
 		try {
 			VcsRepoInfoImpl vcsInfo = ProjectVcsInfoRetriever.getVcsInfo(project);
+			if (directPush && vcsInfo.vcsConnection().getProviderType() != EVcsProvider.BITBUCKET_CLOUD) return;
 			VcsClient vcsClient = vcsClientProvider.getClient(vcsInfo.vcsConnection());
 			String latestHead = vcsClient.getLatestCommitHash(
 					vcsInfo.workspace(), vcsInfo.repoSlug(), request.getTargetBranchName());
-			if (latestHead != null && !latestHead.isBlank()
+			if (directPush) {
+				// A later push must never replace the commit that triggered this job.
+				if (latestHead != null && latestHead.matches("(?i)[a-f0-9]{40}")
+						&& latestHead.regionMatches(true, 0, revision, 0, revision.length())) {
+					request.commitHash = latestHead;
+				}
+			} else if (latestHead != null && !latestHead.isBlank()
 					&& !latestHead.equals(request.getCommitHash())) {
 				log.info("Coalesced branch {} from webhook commit {} to latest head {}",
 						request.getTargetBranchName(), shortHash(request.getCommitHash()), shortHash(latestHead));
 				request.commitHash = latestHead;
 			}
 		} catch (Exception e) {
-			log.warn("Could not refresh latest head for merged branch {} — using webhook commit {}: {}",
+			log.warn("Could not resolve head for branch {} — using webhook commit {}: {}",
 					request.getTargetBranchName(), shortHash(request.getCommitHash()), e.getMessage());
 		}
 	}

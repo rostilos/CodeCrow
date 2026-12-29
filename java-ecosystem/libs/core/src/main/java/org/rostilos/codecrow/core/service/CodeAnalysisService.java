@@ -164,13 +164,10 @@ public class CodeAnalysisService {
         }
     }
 
-    private void applyHistoricalManualDecisions(CodeAnalysis analysis) {
+    private void reconcilePrHistory(CodeAnalysis analysis) {
         if (analysis.getAnalysisType() != AnalysisType.PR_REVIEW || analysis.getPrNumber() == null) return;
-        var decisions = PrIssueHistory.decisions(issueRepository.findByProjectIdAndPrNumber(
+        PrIssueHistory.reconcile(analysis, issueRepository.findByProjectIdAndPrNumber(
                 analysis.getProject().getId(), analysis.getPrNumber()));
-        for (var issue : analysis.getIssues()) {
-            PrIssueHistory.apply(issue, PrIssueHistory.decisionFor(issue, decisions));
-        }
     }
 
     private String normalizeTaskValue(String value, int maxLength) {
@@ -370,7 +367,7 @@ public class CodeAnalysisService {
                     rawIssueCount, savedAnalysis.getIssues().size(),
                     deduped, linesCorrected, diffsRestored);
             
-            applyHistoricalManualDecisions(savedAnalysis);
+            reconcilePrHistory(savedAnalysis);
             return saveAnalysis(savedAnalysis);
 
         } catch (Exception e) {
@@ -558,13 +555,14 @@ public class CodeAnalysisService {
             issueClone.setIssueFingerprint(srcIssue.getIssueFingerprint());
             issueClone.setContentFingerprint(srcIssue.getContentFingerprint());
             issueClone.setCodeSnippet(srcIssue.getCodeSnippet());
-            // Copy PR tracking lineage
-            issueClone.setTrackedFromIssueId(srcIssue.getTrackedFromIssueId());
-            issueClone.setTrackingConfidence(srcIssue.getTrackingConfidence());
+            if (Objects.equals(source.getPrNumber(), newPrNumber)) {
+                issueClone.setTrackedFromIssueId(srcIssue.getId());
+                issueClone.setTrackingConfidence(srcIssue.getTrackingConfidence());
+            }
             saved.addIssue(issueClone);
         }
 
-        applyHistoricalManualDecisions(saved);
+        reconcilePrHistory(saved);
         CodeAnalysis result = saveAnalysis(saved);
         log.info("Cloned analysis {} → {} for PR {} (fingerprint={}, {} issues)",
                 source.getId(), result.getId(), newPrNumber,
@@ -993,22 +991,62 @@ public class CodeAnalysisService {
         return codeAnalysisRepository.save(analysis);
     }
 
+    /**
+     * Tracking and optional checks operate on already saved reviews. Merging a detached
+     * review joins its change graph to every issue, even when only counters changed.
+     */
+    public void refreshSavedAnalysis(CodeAnalysis analysis, List<CodeAnalysisIssue> changes) {
+        Long projectId = analysis.getProject().getId();
+        var saved = codeAnalysisRepository.lockForCountRefresh(projectId, analysis.getId()).orElseThrow();
+        if (!changes.isEmpty()) {
+            // Load the managed rows in one query before merging, preserving optimistic version checks.
+            var ids = changes.stream().map(CodeAnalysisIssue::getId).toList();
+            var rows = issueRepository.findForStatusUpdate(projectId, ids);
+            if (rows.size() != ids.size() || rows.stream().anyMatch(i -> !analysis.getId().equals(i.getAnalysis().getId()))) {
+                throw new IllegalStateException("Tracked issues no longer belong to analysis " + analysis.getId());
+            }
+            // Keep the managed versions for the subsequent provenance update.
+            Collections.copy(changes, issueRepository.saveAll(changes));
+        }
+        // Detached findings may predate a manual decision made while optional checks ran.
+        var counts = IssueCounts.fromGroups(issueRepository.countForAnalysis(projectId, analysis.getId()));
+        analysis.updateIssueCounts(counts);
+        analysis.setAnalysisResult(saved.getAnalysisResult());
+        if (saved.getStatus() == AnalysisStatus.PARTIAL) {
+            analysis.setAnalysisResult(AnalysisResult.SKIPPED);
+        } else {
+            try {
+                qualityGateRepository.findForProject(projectId).ifPresent(gate ->
+                        analysis.setAnalysisResult(qualityGateEvaluator.evaluateCounts(
+                                projectId, analysis.getId(), saved.getStatus(), gate, counts).result()));
+            } catch (RuntimeException unavailable) {
+                log.warn("Quality gate refresh unavailable for analysis {}: {}", analysis.getId(), unavailable.getMessage());
+            }
+        }
+        codeAnalysisRepository.updateIssueCounts(projectId, analysis.getId(), analysis.getTotalIssues(),
+                analysis.getHighSeverityCount(), analysis.getMediumSeverityCount(), analysis.getLowSeverityCount(),
+                analysis.getInfoSeverityCount(), analysis.getResolvedCount(), analysis.getAnalysisResult(), OffsetDateTime.now());
+    }
+
     public CodeAnalysis saveAnalysis(CodeAnalysis analysis) {
         analysis.updateIssueCounts();
         if (analysis.getStatus() == AnalysisStatus.PARTIAL) {
             analysis.setAnalysisResult(AnalysisResult.SKIPPED);
             return codeAnalysisRepository.save(analysis);
         }
+        // A previous review can arrive detached, with a lazy project from the history lookup.
+        CodeAnalysis managed = codeAnalysisRepository.save(analysis);
         try {
-            QualityGate gate = getQualityGateForAnalysis(analysis);
+            QualityGate gate = getQualityGateForAnalysis(managed);
             if (gate != null) {
-                analysis.setAnalysisResult(qualityGateEvaluator.evaluate(analysis, gate).result());
+                managed.setAnalysisResult(qualityGateEvaluator.evaluate(managed, gate).result());
+                analysis.setAnalysisResult(managed.getAnalysisResult());
             }
         } catch (Exception exception) {
             log.warn("Quality gate refresh unavailable for analysis {}; counts remain current: {}",
                     analysis.getId(), exception.getMessage());
         }
-        return codeAnalysisRepository.save(analysis);
+        return managed;
     }
 
     public Optional<CodeAnalysis> findById(Long id) {

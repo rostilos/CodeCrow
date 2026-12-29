@@ -60,7 +60,7 @@ public class ScmEvidenceService {
             if (existing.isPresent()) {
                 evidence = existing.get();
             } else {
-                String diff = client.getCommitDiff(
+                String diff = client.getHistoryCommitDiff(
                         workspace, repository, commit.hash());
                 evidence = new ScmCommitEvidence(
                         projectId,

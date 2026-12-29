@@ -2,6 +2,7 @@ package org.rostilos.codecrow.analysisengine.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.rostilos.codecrow.analysisengine.dto.request.ai.LocalRepositorySnapshot;
+import org.rostilos.codecrow.core.model.vcs.EVcsProvider;
 import org.rostilos.codecrow.core.model.vcs.VcsConnection;
 import org.rostilos.codecrow.vcsclient.VcsClient;
 import org.rostilos.codecrow.vcsclient.VcsClientProvider;
@@ -207,14 +208,17 @@ public class LocalRepositorySnapshotService {
                     null,
                     snapshotDirectory);
 
-            if (proposedFileContents != null || changedFiles != null || deletedFiles != null) {
+            // Direct pushes already contain the complete proposed tree at the pinned head.
+            boolean hasInventory = archiveSnapshot != null && connection.getProviderType() == EVcsProvider.BITBUCKET_CLOUD
+                    && targetRevision.matches("(?i)[0-9a-f]{40}");
+            if (hasInventory || proposedFileContents != null || changedFiles != null || deletedFiles != null) {
                 try {
                     reviewOverlayDirectory = prepareReviewOverlay(
                             proposedFileContents,
                             changedFiles,
                             deletedFiles,
                             targetRevision,
-                            null);
+                            hasInventory ? archiveSnapshot.presentFiles().stream().sorted().toList() : null);
                 } catch (Exception overlayFailure) {
                     deleteTree(reviewOverlayDirectory);
                     reviewOverlayDirectory = null;

@@ -263,11 +263,14 @@ class AiAnalysisRequestImplTest {
             assertThat(request.getPreviousCodeAnalysisIssues()).isNull();
         }
 
-        @Test
-        @DisplayName("should deduplicate issues across versions - keep newer")
-        void shouldDeduplicateKeepNewer() {
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.NullSource
+        @org.junit.jupiter.params.provider.ValueSource(strings = "Missing check")
+        void shouldDeduplicateKeepNewer(String title) {
             CodeAnalysisIssue v1Issue = createIssue(1L, "File.java", 10, IssueSeverity.HIGH, "Bug found", false, 1);
             CodeAnalysisIssue v2Issue = createIssue(2L, "File.java", 11, IssueSeverity.HIGH, "Bug found", false, 2);
+            v1Issue.setTitle(title);
+            v2Issue.setTitle(title);
 
             CodeAnalysis v1 = mock(CodeAnalysis.class);
             when(v1.getIssues()).thenReturn(List.of(v1Issue));
@@ -278,8 +281,11 @@ class AiAnalysisRequestImplTest {
                     .withAllPrAnalysesData(List.of(v2, v1))
                     .build();
 
-            // Should be deduplicated to 1 issue (same fingerprint: same file, same line group, same severity)
-            assertThat(request.getPreviousCodeAnalysisIssues()).hasSize(1);
+            assertThat(request.getPreviousCodeAnalysisIssues()).singleElement().satisfies(issue -> {
+                assertThat(issue.line()).isEqualTo(11);
+                assertThat(issue.prVersion()).isEqualTo(2);
+                assertThat(issue.title()).isEqualTo(title);
+            });
         }
 
         @Test

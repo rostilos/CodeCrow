@@ -22,6 +22,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
+import org.rostilos.codecrow.vcsclient.VcsRateLimitException;
 import java.util.Set;
 
 /**
@@ -38,6 +40,12 @@ public class BitbucketReportingService implements VcsReportingService {
     private static final String LEGACY_CODECROW_INLINE_ISSUE_MARKER =
             "<!-- codecrow-inline-issue -->";
     private static final String LEGACY_CODECROW_ISSUES_MARKER = "<!-- codecrow-issues -->";
+
+    private static final String CHECKS_MARKER = "<!-- codecrow-review-checks -->";
+    private static final Map<String, List<String>> COMMENT_GROUPS = Map.of(
+            "review", List.of(CODECROW_REVIEW_MARKER, "[codecrow-ai-summarize]: #", "[Codecrow AI Summarize]"),
+            "issues", List.of(CODECROW_INLINE_ISSUE_MARKER, LEGACY_CODECROW_INLINE_ISSUE_MARKER, LEGACY_CODECROW_ISSUES_MARKER),
+            "checks", List.of(CHECKS_MARKER));
 
     private final ReportGenerator reportGenerator;
     private final VcsClientProvider vcsClientProvider;
@@ -143,66 +151,60 @@ public class BitbucketReportingService implements VcsReportingService {
                 vcsRepoInfo.getVcsConnection()
         );
 
-        // Code Insights annotations are not discussion threads. Publish each
-        // confidently anchored finding as a native Bitbucket inline comment first.
-        postInlineIssueComments(httpClient, vcsRepoInfo, pullRequestNumber, summary);
+        var action = new CommentOnBitbucketCloudAction(httpClient, vcsRepoInfo, pullRequestNumber);
+        Map<String, List<String>> existing;
+        try {
+            existing = action.findCommentGroups(COMMENT_GROUPS);
+        } catch (IOException unavailable) {
+            VcsRateLimitException.rethrowIfRateLimited(unavailable);
+            if (placeholderCommentId == null) throw unavailable;
+            log.warn("Could not list previous reports, skipping cleanup, inline issues and review checks: {}", unavailable.getMessage());
+            existing = Map.of("review", List.of());
+        }
+        for (String id : existing.getOrDefault("issues", List.of())) {
+            if (id.equals(placeholderCommentId) || existing.get("review").contains(id)
+                    || existing.getOrDefault("checks", List.of()).contains(id)) continue;
+            try {
+                action.deleteCommentById(id);
+            } catch (IOException failed) {
+                VcsRateLimitException.rethrowIfRateLimited(failed);
+                log.warn("Could not remove previous issue comment {}: {}", id, failed.getMessage());
+            }
+        }
+        if (existing.containsKey("issues")) postInlineIssueComments(action, pullRequestNumber, summary);
 
-        // Bitbucket presents the most recently active comment first. Finalize the
-        // summary after the inline threads so the report appears above the issues.
-        postOrUpdateComment(httpClient, vcsRepoInfo, pullRequestNumber, markdownSummary, placeholderCommentId);
-        postReviewCheckSummary(httpClient, vcsRepoInfo, pullRequestNumber,
-                reportGenerator.createReviewChecksMarkdown(codeAnalysis, platformPrEntityId));
-        
+        // Keep the previous report until its replacement has been acknowledged.
+        postOrUpdateComment(action, existing.get("review"), markdownSummary, placeholderCommentId);
+        if (existing.containsKey("checks")) {
+            postReviewCheckSummary(action, pullRequestNumber, existing.get("checks").stream().findFirst().orElse(null),
+                    reportGenerator.createReviewChecksMarkdown(codeAnalysis, platformPrEntityId));
+        }
+
         postReport(httpClient, vcsRepoInfo, codeAnalysis.getCommitHash(), report);
         postAnnotations(httpClient, vcsRepoInfo, codeAnalysis.getCommitHash(), annotations);
 
         log.info("Successfully posted analysis results to Bitbucket");
     }
-    
-    private void postReviewCheckSummary(OkHttpClient httpClient, VcsRepoInfo repository, Long prNumber, String markdown) {
+
+    private void postReviewCheckSummary(CommentOnBitbucketCloudAction action, Long prNumber,
+                                        String id, String markdown) throws IOException {
         if (markdown == null) return;
-        String marker = "<!-- codecrow-review-checks -->";
-        var action = new CommentOnBitbucketCloudAction(httpClient, repository, prNumber);
         try {
-            String id = action.findCommentByMarker(marker);
             if (markdown.isBlank()) {
                 if (id != null) action.deleteCommentById(id);
             } else if (id != null) {
-                action.updateComment(id, marker + "\n" + markdown);
+                action.updateComment(id, CHECKS_MARKER + "\n" + markdown);
             } else {
-                action.postSimpleComment(marker + "\n" + markdown);
+                action.postSimpleComment(CHECKS_MARKER + "\n" + markdown);
             }
         } catch (IOException unavailable) {
+            VcsRateLimitException.rethrowIfRateLimited(unavailable);
             log.warn("Could not publish review-check summary on Bitbucket PR {}: {}", prNumber, unavailable.getMessage());
         }
     }
 
-    private String postOrUpdateComment(
-            OkHttpClient httpClient,
-            VcsRepoInfo vcsRepoInfo,
-            Long pullRequestNumber,
-            String markdownSummary,
-            String placeholderCommentId
-    ) throws IOException {
-
-        log.debug("Posting/updating summary comment to PR {} (placeholderCommentId={})", 
-            pullRequestNumber, placeholderCommentId);
-
-        CommentOnBitbucketCloudAction commentAction = new CommentOnBitbucketCloudAction(
-                httpClient,
-                vcsRepoInfo,
-                pullRequestNumber
-        );
-
-        List<String> existing;
-        try {
-            existing = commentAction.findCommentsByMarkers(List.of(
-                    CODECROW_REVIEW_MARKER, "[codecrow-ai-summarize]: #", "[Codecrow AI Summarize]"));
-        } catch (IOException unavailable) {
-            if (placeholderCommentId == null) throw unavailable;
-            log.warn("Could not list previous reports; updating the known placeholder: {}", unavailable.getMessage());
-            existing = List.of();
-        }
+    private void postOrUpdateComment(CommentOnBitbucketCloudAction commentAction, List<String> existing,
+                                     String markdownSummary, String placeholderCommentId) throws IOException {
         String keep = placeholderCommentId != null ? placeholderCommentId : existing.stream().findFirst().orElse(null);
         String content = markdownSummary + "\n\n" + CODECROW_REVIEW_MARKER;
         if (keep == null) keep = commentAction.postSimpleComment(content);
@@ -211,26 +213,16 @@ public class BitbucketReportingService implements VcsReportingService {
         for (String id : existing) {
             if (!id.equals(keep)) {
                 try { commentAction.deleteCommentById(id); }
-                catch (IOException failed) { log.warn("Could not remove superseded review comment {}: {}", id, failed.getMessage()); }
+                catch (IOException failed) {
+                    VcsRateLimitException.rethrowIfRateLimited(failed);
+                    log.warn("Could not remove superseded review comment {}: {}", id, failed.getMessage());
+                }
             }
         }
-        return keep;
     }
 
-    private void postInlineIssueComments(
-            OkHttpClient httpClient,
-            VcsRepoInfo vcsRepoInfo,
-            Long pullRequestNumber,
-            AnalysisSummary summary
-    ) {
-        CommentOnBitbucketCloudAction commentAction = new CommentOnBitbucketCloudAction(
-                httpClient,
-                vcsRepoInfo,
-                pullRequestNumber
-        );
-
-        cleanupPreviousIssueComments(commentAction, pullRequestNumber);
-
+    private void postInlineIssueComments(CommentOnBitbucketCloudAction commentAction,
+                                         Long pullRequestNumber, AnalysisSummary summary) throws IOException {
         List<BitbucketInlineCommentFormatter.InlineComment> comments =
                 inlineCommentFormatter.formatComments(
                         summary.getIssues(), CODECROW_INLINE_ISSUE_MARKER);
@@ -247,6 +239,7 @@ public class BitbucketReportingService implements VcsReportingService {
                             comment.path(), comment.line(), comment.body(), comment.anchorSide());
                     posted++;
                 } catch (Exception e) {
+                    VcsRateLimitException.rethrowIfRateLimited(e);
                     // A stale or non-diff line can be rejected independently.
                     // Continue so one invalid anchor does not hide other findings.
                     log.warn("Failed to post Bitbucket inline issue on PR {} at {}:{}: {}",
@@ -256,35 +249,6 @@ public class BitbucketReportingService implements VcsReportingService {
         } finally {
             log.info("Posted {}/{} Bitbucket inline issue comment(s) on PR {}",
                     posted, comments.size(), pullRequestNumber);
-        }
-    }
-
-    private void cleanupPreviousIssueComments(
-            CommentOnBitbucketCloudAction commentAction,
-            Long pullRequestNumber
-    ) {
-        deleteCommentsByMarkerBestEffort(
-                commentAction, CODECROW_INLINE_ISSUE_MARKER, pullRequestNumber);
-        deleteCommentsByMarkerBestEffort(
-                commentAction, LEGACY_CODECROW_INLINE_ISSUE_MARKER, pullRequestNumber);
-        deleteCommentsByMarkerBestEffort(
-                commentAction, LEGACY_CODECROW_ISSUES_MARKER, pullRequestNumber);
-    }
-
-    private void deleteCommentsByMarkerBestEffort(
-            CommentOnBitbucketCloudAction commentAction,
-            String marker,
-            Long pullRequestNumber
-    ) {
-        try {
-            int deleted = commentAction.deleteCommentsByMarker(marker);
-            if (deleted > 0) {
-                log.info("Deleted {} previous Bitbucket issue comment(s) with marker {} from PR {}",
-                        deleted, marker, pullRequestNumber);
-            }
-        } catch (Exception e) {
-            log.warn("Failed to clean previous Bitbucket issue comments with marker {} from PR {}: {}",
-                    marker, pullRequestNumber, e.getMessage());
         }
     }
 

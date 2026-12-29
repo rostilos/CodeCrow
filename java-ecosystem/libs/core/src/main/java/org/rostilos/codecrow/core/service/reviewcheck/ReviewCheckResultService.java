@@ -1,6 +1,7 @@
 package org.rostilos.codecrow.core.service.reviewcheck;
 
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
+import org.rostilos.codecrow.core.model.codeanalysis.IssueCounts;
 import org.rostilos.codecrow.core.model.reviewcheck.ReviewCheckResult;
 import org.rostilos.codecrow.core.persistence.repository.reviewcheck.ReviewCheckResultRepository;
 import org.springframework.stereotype.Service;
@@ -15,6 +16,11 @@ public class ReviewCheckResultService {
     private final ReviewCheckResultRepository repository;
 
     public ReviewCheckResultService(ReviewCheckResultRepository repository) { this.repository = repository; }
+
+    @Transactional(readOnly = true)
+    public IssueCounts countFindings(Long projectId, Long analysisId) {
+        return IssueCounts.fromGroups(repository.countFindings(projectId, analysisId));
+    }
 
     @Transactional(readOnly = true)
     public List<ReviewCheckResult> findForAnalysis(CodeAnalysis analysis) {

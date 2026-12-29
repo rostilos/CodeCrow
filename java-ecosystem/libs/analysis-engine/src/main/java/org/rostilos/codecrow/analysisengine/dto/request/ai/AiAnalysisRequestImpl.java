@@ -445,98 +445,14 @@ public class AiAnalysisRequestImpl implements AiAnalysisRequest {
             return self();
         }
 
-        /**
-         * Set previous issues from ALL PR analysis versions.
-         * This provides the LLM with complete issue history including resolved issues,
-         * helping it understand what was already found and fixed.
-         * 
-         * Issues are deduplicated by fingerprint (file + line ±3 + severity + complete
-         * normalized reason).
-         * When duplicates exist across versions, we keep the most recent version's data
-         * but preserve resolved status if ANY version marked it resolved.
-         * 
-         * @param allPrAnalyses List of all analyses for this PR, ordered by version
-         *                      DESC (newest first)
-         */
+        /** Send the same effective history used for persistence and branch import. */
         public T withAllPrAnalysesData(List<CodeAnalysis> allPrAnalyses) {
-            if (allPrAnalyses == null || allPrAnalyses.isEmpty()) {
-                return self();
-            }
-
-            List<CodeAnalysisIssue> history = allPrAnalyses.stream()
-                    .flatMap(analysis -> analysis.getIssues().stream()).toList();
-            var decisions = PrIssueHistory.decisions(history);
-            java.util.Map<String, List<CodeAnalysisIssue>> groups = new java.util.LinkedHashMap<>();
-            for (CodeAnalysisIssue issue : history) {
-                String identity = PrIssueHistory.identity(issue);
-                if (identity == null) {
-                    identity = issue.getAnchorSide() + "::" + computeIssueFingerprint(AiRequestPreviousIssueDTO.fromEntity(issue));
-                }
-                groups.computeIfAbsent(identity, key -> new java.util.ArrayList<>()).add(issue);
-            }
-            this.previousCodeAnalysisIssues = new java.util.ArrayList<>();
-            for (List<CodeAnalysisIssue> group : groups.values()) {
-                CodeAnalysisIssue newest = group.stream().max(java.util.Comparator.comparingInt(issue ->
-                        issue.getAnalysis() != null && issue.getAnalysis().getPrVersion() != null
-                                ? issue.getAnalysis().getPrVersion() : 0)).orElseThrow();
-                CodeAnalysisIssue decision = PrIssueHistory.decisionFor(newest, decisions);
-                CodeAnalysisIssue statusSource = decision != null ? decision
-                        : group.stream().filter(CodeAnalysisIssue::isResolved).findFirst().orElse(newest);
-                boolean resolved = decision != null
-                        ? PrIssueHistory.effectiveResolved(newest, decision)
-                        : statusSource.isResolved();
-                this.previousCodeAnalysisIssues.add(mergeStatus(AiRequestPreviousIssueDTO.fromEntity(newest),
-                        AiRequestPreviousIssueDTO.fromEntity(statusSource), resolved ? "resolved" : "open"));
-            }
-
+            if (allPrAnalyses == null || allPrAnalyses.isEmpty()) return self();
+            var history = allPrAnalyses.stream().flatMap(analysis -> analysis.getIssues().stream()).toList();
+            this.previousCodeAnalysisIssues = PrIssueHistory.summarize(history).stream()
+                    .map(finding -> AiRequestPreviousIssueDTO.fromEntity(finding.latest(), finding.resolution()))
+                    .toList();
             return self();
-        }
-
-        /**
-         * Compute a fingerprint for an issue to detect duplicates across PR versions.
-         * Uses: file + normalized line (±3 tolerance) + severity + complete normalized
-         * reason. A prefix-only reason would merge distinct findings and discard one.
-         */
-        private String computeIssueFingerprint(AiRequestPreviousIssueDTO issue) {
-            String file = issue.file() != null ? issue.file() : "";
-            // Normalize line to nearest multiple of 3 for tolerance
-            int lineGroup = issue.line() != null ? (issue.line() / 3) : 0;
-            String severity = issue.severity() != null ? issue.severity() : "";
-            String normalizedReason = issue.reason() != null
-                    ? issue.reason().toLowerCase().trim()
-                    : "";
-
-            return file + "::" + lineGroup + "::" + severity + "::" + normalizedReason;
-        }
-
-        /**
-         * Merge resolved status from an older issue version into a newer one.
-         * Creates a new DTO with the newer issue's data but the older issue's
-         * resolution info.
-         */
-        private AiRequestPreviousIssueDTO mergeStatus(
-                AiRequestPreviousIssueDTO newer,
-                AiRequestPreviousIssueDTO resolvedOlder, String status) {
-            return new AiRequestPreviousIssueDTO(
-                    newer.id(),
-                    newer.type(),
-                    newer.severity(),
-                    newer.title(),
-                    newer.reason(),
-                    newer.suggestedFixDescription(),
-                    newer.suggestedFixDiff(),
-                    newer.file(),
-                    newer.line(),
-                    newer.branch(),
-                    newer.pullRequestId(),
-                    status,
-                    newer.category(),
-                    newer.prVersion(),
-                    "resolved".equals(status) ? resolvedOlder.resolvedDescription() : null,
-                    "resolved".equals(status) ? resolvedOlder.resolvedByCommit() : null,
-                    "resolved".equals(status) ? resolvedOlder.resolvedInAnalysisId() : null,
-                    newer.anchorSide(),
-                    newer.codeSnippet());
         }
 
         public T withMaxAllowedTokens(int maxAllowedTokens) {

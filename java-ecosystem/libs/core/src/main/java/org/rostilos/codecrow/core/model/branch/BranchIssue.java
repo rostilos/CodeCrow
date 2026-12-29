@@ -12,6 +12,7 @@ import org.rostilos.codecrow.core.util.tracking.ReconcilableIssue;
 import org.rostilos.codecrow.core.util.tracking.TrackingConfidence;
 
 import java.time.OffsetDateTime;
+import java.util.Objects;
 
 /**
  * Independent branch-level issue entity.
@@ -261,57 +262,70 @@ public class BranchIssue implements ReconcilableIssue {
     public static BranchIssue fromCodeAnalysisIssue(CodeAnalysisIssue cai, Branch branch) {
         BranchIssue bi = new BranchIssue();
         bi.setBranch(branch);
-        bi.setOriginIssue(cai);
+        bi.setResolved(cai.isResolved());
+        bi.refreshFrom(cai);
+        bi.setFirstDetectedPrNumber(bi.getOriginPrNumber());
+        return bi;
+    }
+
+    /** Replace detection data without changing the branch row, first detection or lifecycle. */
+    public void refreshFrom(CodeAnalysisIssue cai) {
+        // Branch reconciliation owns verified and remapped positions on the same file and side.
+        boolean stillAtDetection = lastVerifiedCommit == null && trackingConfidence == null
+                && Objects.equals(currentLineNumber, lineNumber)
+                && Objects.equals(currentEndLineNumber, endLineNumber)
+                && Objects.equals(currentScopeStartLine, scopeStartLine)
+                && Objects.equals(currentLineHash, lineHash);
+        if (stillAtDetection || !Objects.equals(filePath, cai.getFilePath()) || getAnchorSide() != cai.getAnchorSide()) {
+            setLastVerifiedCommit(null);
+            setTrackingConfidence(null);
+            setCurrentLineNumber(cai.getLineNumber());
+            setCurrentLineHash(cai.getLineHash());
+            setCurrentEndLineNumber(cai.getEndLineNumber());
+            setCurrentScopeStartLine(cai.getScopeStartLine());
+        }
+        setOriginIssue(cai);
 
         // Full data copy
-        bi.setSeverity(cai.getSeverity());
-        bi.setFilePath(cai.getFilePath());
-        bi.setLineNumber(cai.getLineNumber());
-        bi.setAnchorSide(cai.getAnchorSide());
-        bi.setReason(cai.getReason());
-        bi.setTitle(cai.getTitle());
-        bi.setSuggestedFixDescription(cai.getSuggestedFixDescription());
-        bi.setSuggestedFixDiff(cai.getSuggestedFixDiff());
-        bi.setIssueCategory(cai.getIssueCategory());
-        bi.setResolved(cai.isResolved());
-        bi.setIssueScope(cai.getIssueScope());
-        bi.setEndLineNumber(cai.getEndLineNumber());
-        bi.setScopeStartLine(cai.getScopeStartLine());
+        setSeverity(cai.getSeverity());
+        setFilePath(cai.getFilePath());
+        setLineNumber(cai.getLineNumber());
+        setAnchorSide(cai.getAnchorSide());
+        setReason(cai.getReason());
+        setTitle(cai.getTitle());
+        setSuggestedFixDescription(cai.getSuggestedFixDescription());
+        setSuggestedFixDiff(cai.getSuggestedFixDiff());
+        setIssueCategory(cai.getIssueCategory());
+
+        setIssueScope(cai.getIssueScope());
+        setEndLineNumber(cai.getEndLineNumber());
+        setScopeStartLine(cai.getScopeStartLine());
 
         // VCS author
-        bi.setVcsAuthorId(cai.getVcsAuthorId());
-        bi.setVcsAuthorUsername(cai.getVcsAuthorUsername());
-        bi.setIntroducingCommitHash(cai.getIntroducingCommitHash());
-        bi.setIntroducingAuthorName(cai.getIntroducingAuthorName());
-        bi.setIntroducingAuthorEmail(cai.getIntroducingAuthorEmail());
-        bi.setAuthorProvenanceConfidence(cai.getAuthorProvenanceConfidence());
+        setVcsAuthorId(cai.getVcsAuthorId());
+        setVcsAuthorUsername(cai.getVcsAuthorUsername());
+        setIntroducingCommitHash(cai.getIntroducingCommitHash());
+        setIntroducingAuthorName(cai.getIntroducingAuthorName());
+        setIntroducingAuthorEmail(cai.getIntroducingAuthorEmail());
+        setAuthorProvenanceConfidence(cai.getAuthorProvenanceConfidence());
 
         // Tracking hashes
-        bi.setLineHash(cai.getLineHash());
-        bi.setLineHashContext(cai.getLineHashContext());
-        bi.setIssueFingerprint(cai.getIssueFingerprint());
-        bi.setContentFingerprint(bi.isResolved()
+        setLineHash(cai.getLineHash());
+        setLineHashContext(cai.getLineHashContext());
+        setIssueFingerprint(cai.getIssueFingerprint());
+        setContentFingerprint(isResolved()
                 ? null
                 : AnchoredIssueIdentity.forBranchStorage(cai));
-        bi.setCodeSnippet(cai.getCodeSnippet());
-
-        // Initialize current position from detection position
-        bi.setCurrentLineNumber(cai.getLineNumber());
-        bi.setCurrentLineHash(cai.getLineHash());
-        bi.setCurrentEndLineNumber(cai.getEndLineNumber());
-        bi.setCurrentScopeStartLine(cai.getScopeStartLine());
+        setCodeSnippet(cai.getCodeSnippet());
 
         // Detection provenance
-        bi.setDetectionSource(cai.getDetectionSource());
+        setDetectionSource(cai.getDetectionSource());
         if (cai.getAnalysis() != null) {
-            bi.setOriginAnalysisId(cai.getAnalysis().getId());
-            bi.setOriginPrNumber(cai.getAnalysis().getPrNumber());
-            bi.setOriginCommitHash(cai.getAnalysis().getCommitHash());
-            bi.setOriginBranchName(cai.getAnalysis().getBranchName());
-            bi.setFirstDetectedPrNumber(cai.getAnalysis().getPrNumber());
+            setOriginAnalysisId(cai.getAnalysis().getId());
+            setOriginPrNumber(cai.getAnalysis().getPrNumber());
+            setOriginCommitHash(cai.getAnalysis().getCommitHash());
+            setOriginBranchName(cai.getAnalysis().getBranchName());
         }
-
-        return bi;
     }
 
     // ── Getters / Setters ───────────────────────────────────────────────

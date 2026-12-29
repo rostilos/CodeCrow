@@ -50,6 +50,15 @@ public interface BranchIssueRepository extends JpaRepository<BranchIssue, Long> 
         return findByOriginIssueId(codeAnalysisIssueId);
     }
 
+    @Query("""
+            SELECT i FROM BranchIssue i JOIN FETCH i.branch b WHERE b.project.id = :projectId
+              AND i.originIssue.id IN :ids ORDER BY i.id
+            """)
+    List<BranchIssue> findForOriginStatusUpdate(@Param("projectId") Long projectId, @Param("ids") List<Long> ids);
+
+    @Query("SELECT i FROM BranchIssue i JOIN FETCH i.branch b WHERE b.project.id = :projectId AND i.id IN :ids ORDER BY i.id")
+    List<BranchIssue> findProjectIssuesByIds(Long projectId, List<Long> ids);
+
     // ── Bulk operations ─────────────────────────────────────────────────
 
     void deleteByBranchId(Long branchId);
@@ -154,10 +163,19 @@ public interface BranchIssueRepository extends JpaRepository<BranchIssue, Long> 
         Pageable pageable
     );
 
-    // ── All branch issues (for in-memory filtering in controller) ───────
-
-    @Query("SELECT bi FROM BranchIssue bi " +
-           "WHERE bi.branch.id = :branchId " +
-           "ORDER BY bi.id DESC")
-    List<BranchIssue> findAllByBranchIdWithIssues(@Param("branchId") Long branchId);
+    @Query("""
+            SELECT i FROM BranchIssue i JOIN FETCH i.branch b
+            WHERE b.id = :branchId AND b.project.id = :projectId
+              AND (:resolved IS NULL OR i.resolved = :resolved)
+              AND (:severity IS NULL OR CAST(i.severity AS String) = :severity)
+              AND (:category IS NULL OR CAST(i.issueCategory AS String) = :category)
+              AND (:file = '' OR LOCATE(:file, LOWER(i.filePath)) > 0)
+              AND (:author = '' OR LOCATE(:author, LOWER(i.vcsAuthorUsername)) > 0)
+              AND i.createdAt >= COALESCE(:fromDate, i.createdAt)
+              AND i.createdAt <= COALESCE(:toDate, i.createdAt)
+            ORDER BY i.id DESC
+            """)
+    Page<BranchIssue> searchBranchIssues(Long projectId, Long branchId, Boolean resolved,
+            String severity, String category, String file, String author,
+            java.time.OffsetDateTime fromDate, java.time.OffsetDateTime toDate, Pageable pageable);
 }

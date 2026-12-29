@@ -16,6 +16,8 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.transaction.annotation.Transactional;
 import org.rostilos.codecrow.core.model.job.*;
+import org.rostilos.codecrow.core.model.analysis.AnalysisLock;
+import org.rostilos.codecrow.core.model.analysis.AnalysisLockType;
 import org.rostilos.codecrow.core.model.codeanalysis.*;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
 import org.rostilos.codecrow.core.model.project.Project;
@@ -402,13 +404,63 @@ class RepositoryBoundaryIT {
         assertThat(jobs.findRecoverableWebhookJobs(OffsetDateTime.now(),PageRequest.of(0,50))).isEmpty();
         em.createNativeQuery("UPDATE job SET updated_at = :old WHERE id = :id")
                 .setParameter("old",OffsetDateTime.now().minusHours(1)).setParameter("id",id).executeUpdate();
-        assertThat(jobs.findAbandonedRunningWebhookJobs(OffsetDateTime.now().minusMinutes(30),PageRequest.of(0,20)))
+        assertThat(jobs.findAbandonedWebhookJobs(OffsetDateTime.now().minusMinutes(30),PageRequest.of(0,20)))
                 .extracting(Job::getId).contains(id);
-        assertThat(jobs.failAbandonedRunningWebhookJob(id,OffsetDateTime.now().minusMinutes(30),OffsetDateTime.now(),"Outcome unknown")).isEqualTo(1);
+        assertThat(jobs.failAbandonedWebhookJob(id,OffsetDateTime.now().minusMinutes(30),OffsetDateTime.now(),"Outcome unknown")).isEqualTo(1);
         assertThat(jobs.claimPipelineJobForExecution(id,OffsetDateTime.now())).isZero();
         assertThat(jobs.findById(id).orElseThrow().getStatus()).isEqualTo(JobStatus.FAILED);
         assertThat(jobs.findRecoverableWebhookJobs(OffsetDateTime.now(),PageRequest.of(0,50))).isEmpty();
     }
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = JobType.class, names = {"ANALYZE_COMMAND", "REVIEW_COMMAND"})
+    @Transactional
+    void interruptedPrCommandsCanOnlyFailWithoutReplayOrAnActiveLease(JobType type) {
+        var project = binding("42", "repo", "one", workspace()).getProject();
+        var now = OffsetDateTime.now();
+        var cutoff = now.minusMinutes(30);
+        var page = PageRequest.of(0, 20);
+        var job = new Job();
+        job.setProject(project);
+        job.setTriggerSource(JobTriggerSource.WEBHOOK);
+        job.setJobType(type);
+        job.setPrNumber(269L);
+        em.persist(job);
+        em.flush();
+        Long id = job.getId();
+        for (var status : java.util.List.of(JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RUNNING)) {
+            em.createNativeQuery("UPDATE job SET status = :status, updated_at = :old WHERE id = :id")
+                    .setParameter("status", status.name()).setParameter("old", now.minusHours(1))
+                    .setParameter("id", id).executeUpdate();
+            em.clear();
+            assertThat(jobs.findRecoverableWebhookJobs(cutoff, page)).extracting(Job::getId).doesNotContain(id);
+            assertThat(jobs.claimRecoverableWebhookJob(id, cutoff, now)).isZero();
+            assertThat(jobs.findAbandonedWebhookJobs(cutoff, page)).extracting(Job::getId).contains(id);
+        }
+
+        // A renewal or activity after selection must also win against the conditional update.
+        var lease = new AnalysisLock();
+        lease.setProject(em.getReference(Project.class, project.getId()));
+        lease.setAnalysisType(AnalysisLockType.PR_ANALYSIS);
+        lease.setLockKey("review-" + id);
+        lease.setBranchName("topic");
+        lease.setPrNumber(269L);
+        lease.setExpiresAt(now.plusMinutes(5));
+        em.persist(lease);
+        em.flush();
+        assertThat(jobs.findAbandonedWebhookJobs(cutoff, page)).extracting(Job::getId).doesNotContain(id);
+        assertThat(jobs.failAbandonedWebhookJob(id, cutoff, now, "Interrupted")).isZero();
+        em.remove(em.find(AnalysisLock.class, lease.getId()));
+        jobs.touchJob(id, now);
+        assertThat(jobs.failAbandonedWebhookJob(id, cutoff, now, "Interrupted")).isZero();
+        jobs.touchJob(id, now.minusHours(1));
+        assertThat(jobs.failAbandonedWebhookJob(id, cutoff, now, "Interrupted")).isOne();
+        assertThat(jobs.failAbandonedWebhookJob(id, cutoff, now, "Duplicate")).isZero();
+        var saved = jobs.findById(id).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(JobStatus.FAILED);
+        assertThat(saved.getErrorMessage()).isEqualTo("Interrupted");
+        assertThat(jobs.findRecoverableWebhookJobs(now, page)).extracting(Job::getId).doesNotContain(id);
+    }
+
     @Test void migrationPreservesExistingBindingAndAllowsIndependentScopes() throws Exception {
         String schema="binding_test_"+UUID.randomUUID().toString().replace("-","");
         try (var conn=dataSource.getConnection(); var sql=conn.createStatement()) {
@@ -503,8 +555,8 @@ class RepositoryBoundaryIT {
                 var history = switch (lookup) {
                     case "fileIssues" -> issues.findByProjectIdAndFilePath(source[1], "file.java");
                     case "branchIssues" -> issues.findByProjectIdAndBranchNameAndFilePath(source[1], "main", "file.java");
-                    case "prIssues" -> issues.findByProjectIdAndPrNumberAndFilePathNewestFirst(source[1], 9L, "file.java");
-                    case "multiPrIssues" -> issues.findByProjectIdAndPrNumberInAndFilePathNewestFirst(source[1], java.util.Set.of(9L), "file.java");
+                    case "prIssues" -> issues.findByProjectIdAndPrNumber(source[1], 9L);
+                    case "multiPrIssues" -> issues.findByProjectIdAndPrNumberIn(source[1], java.util.Set.of(9L));
                     default -> throw new AssertionError(lookup);
                 };
                 assertThat(history).hasSize(30).allSatisfy(issue -> {

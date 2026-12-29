@@ -55,6 +55,32 @@ class LocalRepositorySnapshotServiceTest {
         verifyNoInteractions(provider);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void pinnedBitbucketCheckoutSuppliesTheReviewInventoryWithoutApiTraversal(boolean directPush) throws Exception {
+        var archive = mock(BranchArchiveService.class);
+        var provider = mock(VcsClientProvider.class);
+        var connection = new VcsConnection();
+        connection.setProviderType(org.rostilos.codecrow.core.model.vcs.EVcsProvider.BITBUCKET_CLOUD);
+        String revision = "a".repeat(40);
+        when(archive.downloadAndExtractSnapshotToDirectory(any(), anyString(), anyString(), anyString(), isNull(), any()))
+                .thenReturn(new BranchArchiveService.ArchiveDirectorySnapshot(
+                        java.util.Set.of("app.ts"), java.util.Set.of("app.ts", "binary.dat")));
+        var service = new LocalRepositorySnapshotService(archive, provider, temporaryRoot);
+        var prepared = directPush
+                ? service.prepare(connection, "team", "repo", "main", revision)
+                : service.prepareForReview(connection, "team", "repo", "main", revision,
+                        Map.of("new.ts", "contents"), List.of("new.ts"), List.of());
+        try (var snapshot = prepared.orElseThrow()) {
+            var manifest = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(snapshot.reviewOverlayPath().resolve("manifest.json").toFile());
+            assertThat(manifest.path("targetRevision").asText()).isEqualTo(revision);
+            assertThat(manifest.path("changedFiles").size()).isEqualTo(directPush ? 0 : 1);
+            assertThat(manifest.path("targetFiles").toString()).isEqualTo("[\"app.ts\",\"binary.dat\"]");
+        }
+        verifyNoInteractions(provider);
+    }
+
     @Test
     void cleanupRemovesOnlyAbandonedReviewTrees() throws Exception {
         BranchArchiveService archiveService = mock(BranchArchiveService.class);

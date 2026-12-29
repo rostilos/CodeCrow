@@ -126,6 +126,49 @@ class JobServiceTest {
         }
     }
 
+    @Test
+    void onlyTheWorkerThatClaimedTheReviewCommandCanCompleteIt() {
+        var receipt = new Job();
+        var saved = new Job();
+        for (var job : java.util.List.of(receipt, saved)) {
+            setField(job, "id", 110L);
+            job.setJobType(JobType.REVIEW_COMMAND);
+            job.setTriggerSource(JobTriggerSource.WEBHOOK);
+        }
+        when(jobRepository.findByIdForUpdate(110L)).thenReturn(Optional.of(saved));
+        when(jobRepository.findById(110L)).thenReturn(Optional.of(saved));
+        when(jobRepository.save(saved)).thenReturn(saved);
+        when(jobLogRepository.save(any(JobLog.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThat(jobService.claimWebhookJobForExecution(receipt)).isTrue();
+        assertThat(jobService.claimWebhookJobForExecution(receipt)).isFalse();
+        assertThat(jobService.completeJob(receipt).getStatus()).isEqualTo(JobStatus.COMPLETED);
+    }
+
+    @Test
+    void lateCommandWorkerCannotReplaceAnInterruptedOutcome() {
+        var receipt = new Job();
+        setField(receipt, "id", 111L);
+        receipt.setJobType(JobType.ANALYZE_COMMAND);
+        receipt.setTriggerSource(JobTriggerSource.WEBHOOK);
+        receipt.start();
+        var saved = new Job();
+        saved.setJobType(receipt.getJobType());
+        saved.setTriggerSource(receipt.getTriggerSource());
+        saved.fail("Outcome unknown");
+        when(jobRepository.findByIdForUpdate(111L)).thenReturn(Optional.of(saved));
+
+        assertThat(jobService.queueWebhookJob(receipt, "{}")).isSameAs(saved);
+        assertThat(jobService.claimWebhookJobForExecution(receipt)).isFalse();
+        assertThat(jobService.completeJob(receipt)).isSameAs(saved);
+        assertThat(jobService.skipJob(receipt, "Late skip")).isSameAs(saved);
+        assertThat(jobService.failJob(receipt, "Late failure")).isSameAs(saved);
+        assertThat(saved.getStatus()).isEqualTo(JobStatus.FAILED);
+        assertThat(saved.getErrorMessage()).isEqualTo("Outcome unknown");
+        verify(jobRepository, never()).save(any());
+        verifyNoInteractions(jobLogRepository);
+    }
+
     @Nested
     @DisplayName("queueWebhookJob()")
     class QueueWebhookJobTests {
@@ -134,7 +177,7 @@ class JobServiceTest {
         void persistsExecutablePayloadBeforeAsyncDispatch() {
             Job job = new Job();
             setField(job, "id", 104L);
-            when(jobRepository.findById(104L)).thenReturn(Optional.of(job));
+            when(jobRepository.findByIdForUpdate(104L)).thenReturn(Optional.of(job));
             when(jobRepository.save(job)).thenReturn(job);
             when(jobLogRepository.save(any(JobLog.class)))
                     .thenAnswer(inv -> inv.getArgument(0));

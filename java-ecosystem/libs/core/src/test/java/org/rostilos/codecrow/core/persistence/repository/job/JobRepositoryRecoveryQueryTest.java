@@ -12,30 +12,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 class JobRepositoryRecoveryQueryTest {
 
     @Test
-    void genericWebhookSelectionIsLimitedToPrAndBranchAnalysis() throws Exception {
-        assertGenericWebhookTypes(query(
-                "findRecoverableWebhookJobs",
-                OffsetDateTime.class,
-                Pageable.class));
-        assertGenericWebhookTypes(query(
-                "findAbandonedRunningWebhookJobs",
-                OffsetDateTime.class,
-                Pageable.class));
+    void onlyPrAndBranchAnalysisCanBeRedispatched() throws Exception {
+        for (String sql : java.util.List.of(
+                query("findRecoverableWebhookJobs", OffsetDateTime.class, Pageable.class),
+                query("claimRecoverableWebhookJob", Long.class, OffsetDateTime.class, OffsetDateTime.class))) {
+            assertGenericWebhookTypes(sql);
+            assertThat(sql).doesNotContain("JobType.ANALYZE_COMMAND", "JobType.REVIEW_COMMAND");
+        }
     }
 
     @Test
-    void genericWebhookAtomicClaimsRepeatTheSameTypeBoundary() throws Exception {
-        assertGenericWebhookTypes(query(
-                "claimRecoverableWebhookJob",
-                Long.class,
-                OffsetDateTime.class,
-                OffsetDateTime.class));
-        assertGenericWebhookTypes(query(
-                "failAbandonedRunningWebhookJob",
-                Long.class,
-                OffsetDateTime.class,
-                OffsetDateTime.class,
-                String.class));
+    void failureSelectionAndUpdateAlsoCoverInactivePrCommands() throws Exception {
+        for (String sql : java.util.List.of(
+                query("findAbandonedWebhookJobs", OffsetDateTime.class, Pageable.class),
+                query("failAbandonedWebhookJob", Long.class, OffsetDateTime.class, OffsetDateTime.class, String.class))) {
+            assertGenericWebhookTypes(sql);
+            assertThat(sql).contains("JobType.ANALYZE_COMMAND", "JobType.REVIEW_COMMAND", "AnalysisLock");
+        }
     }
 
     private static String query(String methodName, Class<?>... parameters)
@@ -57,8 +50,6 @@ class JobRepositoryRecoveryQueryTest {
                 .doesNotContain("JobType.REPO_SYNC")
                 .doesNotContain("JobType.SUMMARIZE_COMMAND")
                 .doesNotContain("JobType.ASK_COMMAND")
-                .doesNotContain("JobType.ANALYZE_COMMAND")
-                .doesNotContain("JobType.REVIEW_COMMAND")
                 .doesNotContain("JobType.QA_DOC_COMMAND")
                 .doesNotContain("JobType.IGNORED_COMMENT");
     }

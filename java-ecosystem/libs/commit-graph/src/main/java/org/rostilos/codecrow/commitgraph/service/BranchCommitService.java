@@ -115,9 +115,9 @@ public class BranchCommitService {
             String workspace = project.getEffectiveVcsRepoInfo().getRepoWorkspace();
             String slug = project.getEffectiveVcsRepoInfo().getRepoSlug();
 
-            // Fetch recent commit history for the branch
-            List<VcsCommit> commits = vcsClient.getCommitHistory(
-                    workspace, slug, targetBranchName, DEFAULT_COMMIT_FETCH_LIMIT);
+            // A newer push must not be marked covered by this execution.
+            List<VcsCommit> commits = vcsClient.getCommitHistoryUntil(
+                    workspace, slug, commitHash, lastKnownHead, DEFAULT_COMMIT_FETCH_LIMIT);
 
             if (commits == null || commits.isEmpty()) {
                 log.warn("No commits returned from VCS for branch {} — falling back to HEAD only",

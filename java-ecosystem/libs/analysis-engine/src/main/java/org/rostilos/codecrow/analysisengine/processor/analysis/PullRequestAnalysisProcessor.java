@@ -404,20 +404,7 @@ public class PullRequestAnalysisProcessor {
 
             // === Deterministic PR issue tracking against previous iteration ===
             try {
-                if (previousAnalysis.isPresent()) {
-                    CodeAnalysis previous = previousAnalysis.get();
-                    boolean refreshedSameRecord = newAnalysis == previous
-                            || (newAnalysis.getId() != null && newAnalysis.getId().equals(previous.getId()));
-                    if (refreshedSameRecord) {
-                        log.debug("Skipping PR iteration tracking for refreshed analysis record {}",
-                                newAnalysis.getId());
-                    } else {
-                        Map<String, String> prevFileContents = fileSnapshotService.getFileContentsMap(
-                                previous.getId());
-                        prIssueTrackingService.trackPrIteration(
-                                newAnalysis, previous, fileContents, prevFileContents);
-                    }
-                }
+                prIssueTrackingService.trackPrIteration(newAnalysis, previousAnalysis.orElse(null), fileContents);
             } catch (Exception trackEx) {
                 log.warn("PR issue tracking failed (non-critical): {}", trackEx.getMessage());
             }
@@ -449,7 +436,7 @@ public class PullRequestAnalysisProcessor {
             requireConfirmedLease(lockLease);
             boolean partial = newAnalysis.getStatus() == AnalysisStatus.PARTIAL;
             if (!partial) {
-                markPrCommitsAnalyzed(project, request, newAnalysis);
+                markPrCommitsAnalyzed(project, request, newAnalysis, aiRequest.getBaseCommitHash());
             }
 
             // Publish successful completion event
@@ -1008,21 +995,20 @@ public class PullRequestAnalysisProcessor {
      * as analyzed in the analyzed_commit table.
      *
      * @param project      the project
-     * @param sourceBranch the PR source branch (where the commits live)
-     * @param commitHash   the HEAD commit of the source branch
+     * @param targetBaseRevision base pinned during review preparation
      * @param analysis     the CodeAnalysis to link, or null for cache-hit scenarios
      */
     private void markPrCommitsAnalyzed(
             Project project,
             PrProcessRequest request,
-            CodeAnalysis analysis) {
+            CodeAnalysis analysis,
+            String targetBaseRevision) {
         try {
             String sourceBranch = request.getSourceBranchName();
             String targetBranch = request.getTargetBranchName();
             String commitHash = request.getCommitHash();
             if (commitHash == null) return;
 
-            String targetBaseRevision = null;
             List<String> analyzedHashes = List.of(commitHash);
             if (scmEvidenceService != null) {
                 try {
@@ -1030,13 +1016,9 @@ public class PullRequestAnalysisProcessor {
                             project.getEffectiveVcsRepoInfo().getVcsConnection());
                     String workspace = project.getEffectiveVcsRepoInfo().getRepoWorkspace();
                     String repository = project.getEffectiveVcsRepoInfo().getRepoSlug();
-                    var pullRequest = client.getPullRequest(
-                            workspace, repository, request.getPullRequestId());
-                    targetBaseRevision = pullRequest != null
-                            ? pullRequest.baseCommit() : null;
-                    List<VcsCommit> newestFirst = client.getCommitHistory(
-                            workspace, repository, sourceBranch,
-                            SCM_EVIDENCE_COMMIT_LIMIT);
+                    List<VcsCommit> newestFirst = client.getCommitHistoryUntil(
+                            workspace, repository, commitHash, targetBaseRevision,
+                            targetBaseRevision == null ? 1 : SCM_EVIDENCE_COMMIT_LIMIT);
                     List<VcsCommit> prCommits = selectPrEvidenceCommits(
                             newestFirst, commitHash, targetBaseRevision);
                     Collections.reverse(prCommits);

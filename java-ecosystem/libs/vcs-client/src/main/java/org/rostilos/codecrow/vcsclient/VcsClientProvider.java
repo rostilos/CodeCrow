@@ -38,6 +38,9 @@ import java.security.GeneralSecurityException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -74,6 +77,38 @@ public class VcsClientProvider {
 
     @org.springframework.beans.factory.annotation.Autowired
     private VcsRateLimits rateLimits = new VcsRateLimits();
+
+    private final ThreadLocal<RepositoryScope> repositoryScope = new ThreadLocal<>();
+
+    public RepositoryScope openRepositoryScope() {
+        var scope = new RepositoryScope(repositoryScope.get());
+        repositoryScope.set(scope);
+        return scope;
+    }
+
+    /** Repository data must never enter the shared HTTP transport cache. */
+    public final class RepositoryScope implements AutoCloseable {
+        private final RepositoryScope previous;
+        private final Map<Object, BitbucketCloudClient.GitScope> stores = new HashMap<>();
+
+        private RepositoryScope(RepositoryScope previous) {
+            this.previous = previous;
+        }
+
+        private BitbucketCloudClient.GitScope store(VcsConnection connection) {
+            Object key = connection.getId() == null ? connection : List.of(
+                    connection.getWorkspace() == null ? "unknown" : String.valueOf(connection.getWorkspace().getId()),
+                    connection.getId());
+            return stores.computeIfAbsent(key, ignored -> new BitbucketCloudClient.GitScope());
+        }
+
+        @Override
+        public void close() {
+            if (previous == null) repositoryScope.remove();
+            else repositoryScope.set(previous);
+            stores.values().forEach(BitbucketCloudClient.GitScope::close);
+        }
+    }
 
     private final VcsConnectionRepository connectionRepository;
     private final BitbucketConnectInstallationRepository connectInstallationRepository;
@@ -664,7 +699,8 @@ public class VcsClientProvider {
     ) {
         return switch (connection.getProviderType()) {
             case BITBUCKET_CLOUD -> new BitbucketCloudClient(
-                    transport.httpClient(), null, transport.accessToken().orElse(null));
+                    transport.httpClient(), null, transport.accessToken().orElse(null),
+                    repositoryScope.get() == null ? null : repositoryScope.get().store(connection));
             case GITHUB -> new GitHubClient(transport.httpClient());
             case GITLAB -> new GitLabClient(
                     transport.httpClient(),

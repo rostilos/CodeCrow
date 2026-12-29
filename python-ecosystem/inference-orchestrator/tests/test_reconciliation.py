@@ -18,6 +18,7 @@ from service.review.orchestrator.reconciliation import (
     issues_are_semantic_dedup_candidates,
     _build_batches,
     reconcile_previous_issues,
+    suppress_closed_duplicates,
 )
 
 
@@ -194,6 +195,7 @@ class TestDeduplicateIssues:
         result = deduplicate_issues(issues)
         assert len(result) == 1
         assert result[0]["status"] == "resolved"
+        assert deduplicate_issues(issues[::-1]) == result
 
     def test_pydantic_model_input(self):
         issue = _make_issue()
@@ -225,7 +227,8 @@ class TestFormatPreviousIssuesForBatch:
              "resolvedDescription": "Fixed formatting"},
         ]
         result = format_previous_issues_for_batch(issues)
-        assert result == ""
+        assert "Style issue" in result and "Fixed formatting" in result
+        assert "ID:2" not in result and "OPEN ISSUES" not in result
 
     def test_ignored_issue_is_context_only(self):
         issues = [
@@ -237,7 +240,7 @@ class TestFormatPreviousIssuesForBatch:
 
         assert result == ""
 
-    def test_terminal_history_is_excluded_when_open_history_exists(self):
+    def test_resolved_context_is_separate_from_open_ids(self):
         issues = [
             {"id": "1", "severity": "HIGH", "file": "a.py", "line": 10,
              "reason": "Open defect", "status": "open", "prVersion": 2},
@@ -248,8 +251,8 @@ class TestFormatPreviousIssuesForBatch:
         result = format_previous_issues_for_batch(issues)
 
         assert "Open defect" in result
-        assert "Already fixed" not in result
-        assert "terminal history is excluded" in result
+        assert "Already fixed" in result and "context only" in result
+        assert "ID:1" in result and "ID:2" not in result
 
     def test_instructions_present(self):
         issues = [{"id": "1", "severity": "HIGH", "file": "a.py", "reason": "r"}]
@@ -644,6 +647,29 @@ class TestReconcilePreviousIssues:
 
         assert await reconcile_previous_issues(mock_request, [model_echo]) == []
         assert await reconcile_previous_issues(mock_request, []) == []
+
+    @pytest.mark.asyncio
+    async def test_no_id_echo_after_empty_iteration_and_distinct_same_line_issue(self, mock_request):
+        defect = dict(file="a.py", line=10, title="Unsafe update",
+                      reason="The update overwrites the previous record without checking its owner.")
+        closed = dict(defect, id="42", status="resolved", prVersion=2, resolvedDescription="Guard added")
+        other = dict(defect, id="44", status="open", title="Null record", reason="Missing null check.")
+        mock_request.previousCodeAnalysisIssues = [closed, other]
+        echo = _make_issue(**dict(defect, line=19))
+        fresh = _make_issue(file="a.py", line=10, reason="Writes to the wrong database.")
+        ledger = MagicMock()
+        result = await reconcile_previous_issues(mock_request, [echo, fresh], candidate_ledger=ledger)
+        assert [issue.id for issue in result] == [None, "44"]
+        ledger.reject.assert_called_once_with(echo, gate="reconciliation", code="terminal_history_duplicate")
+
+    def test_cross_file_echo_after_resolution_preserves_other_paths_and_sides(self):
+        closed = _make_issue(id="42", isResolved=True, title="Risky write", reason="Missing guard")
+        fresh = closed.model_copy(update={"id": "new", "isResolved": False})
+        other_file = fresh.model_copy(update={"file": "other/app.py"})
+        base = fresh.model_copy(update={"anchorSide": "BASE"})
+        assert suppress_closed_duplicates([fresh, other_file, base], [closed]) == [other_file, base]
+        retained = fresh.model_copy(update={"id": "43"})
+        assert suppress_closed_duplicates([retained], [closed, {"id": "43", "status": "open"}]) == [retained]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("explicit_first", [False, True])

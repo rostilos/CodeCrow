@@ -437,6 +437,9 @@ public final class LocalRepoClient implements VcsMcpClient {
         try {
             return readLocalFile(filePath);
         } catch (NoSuchFileException absentFromSnapshot) {
+            if (hasTargetInventory() && !reviewOverlay.targetFiles().contains(normalizeRepositoryPath(filePath))) {
+                throw absentFromSnapshot;
+            }
             return providerClient().getBranchFileContent(
                     workspace, repoSlug, targetFallbackRef(), filePath);
         }
@@ -480,8 +483,7 @@ public final class LocalRepoClient implements VcsMcpClient {
         String targetRef = targetRevision != null && !targetRevision.isBlank()
                 ? targetRevision
                 : targetBranch;
-        if (targetRevision != null && targetRevision.equals(reviewOverlay.targetRevision())
-                && reviewOverlay.targetFiles() != null) {
+        if (hasTargetInventory()) {
             try {
                 return ReviewFileContent.targetHead(normalizedPath, readLocalFile(normalizedPath));
             } catch (NoSuchFileException absentLocally) {
@@ -506,8 +508,7 @@ public final class LocalRepoClient implements VcsMcpClient {
         if (literal == null || literal.isBlank() || literal.contains("\n") || literal.contains("\r")) {
             throw new IOException("Provide one nonblank, single-line literal");
         }
-        boolean inventoryKnown = targetRevision != null && targetRevision.equals(reviewOverlay.targetRevision())
-                && reviewOverlay.targetFiles() != null;
+        boolean inventoryKnown = hasTargetInventory();
         var paths = new TreeSet<>(reviewOverlay.changedFiles());
         if (inventoryKnown) paths.addAll(reviewOverlay.targetFiles());
         paths.removeAll(reviewOverlay.deletedFiles());
@@ -555,6 +556,11 @@ public final class LocalRepoClient implements VcsMcpClient {
         result.put("filesExamined", scanned);
         result.put("coverage", inventoryKnown && missing.isEmpty() ? "complete_page" : "partial_page");
         return result;
+    }
+
+    private boolean hasTargetInventory() {
+        return reviewOverlay != null && targetRevision != null && targetRevision.equals(reviewOverlay.targetRevision())
+                && reviewOverlay.targetFiles() != null;
     }
 
     private String targetFallbackRef() {
@@ -734,9 +740,7 @@ public final class LocalRepoClient implements VcsMcpClient {
         try {
             return readDirectory(dirPath);
         } catch (NoSuchFileException absentFromSnapshot) {
-            if (reviewOverlay != null && targetRevision != null
-                    && targetRevision.equals(reviewOverlay.targetRevision())
-                    && reviewOverlay.targetFiles() != null) {
+            if (hasTargetInventory()) {
                 String prefix = normalizeRepositoryPath(dirPath) + "/";
                 if (reviewOverlay.targetFiles().stream().noneMatch(path -> path.startsWith(prefix))) {
                     throw absentFromSnapshot;

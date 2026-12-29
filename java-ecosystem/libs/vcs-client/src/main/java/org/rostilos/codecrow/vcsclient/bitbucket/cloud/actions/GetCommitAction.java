@@ -53,6 +53,7 @@ public class GetCommitAction {
         try (Response response = authorizedOkHttpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 String body = response.body() != null ? response.body().string() : "";
+                org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(response, body);
                 throw new IOException(String.format(
                         "Bitbucket returned non-success response %d while resolving commit: %s",
                         response.code(), body));

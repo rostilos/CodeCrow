@@ -333,6 +333,27 @@ class BranchAnalysisProcessorTest {
     @DisplayName("process()")
     class ProcessTests {
 
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+        void expandsOnlyMatchingBitbucketPushBeforeLockAndDiff(boolean matching) throws IOException {
+            BranchProcessRequest request = createRequest();
+            request.commitHash = "abcdef123456";
+            String tip = (matching ? request.commitHash : "0123456789ab") + "0".repeat(28);
+            when(projectService.getProjectWithConnections(1L)).thenReturn(project);
+            VcsRepoInfo repo = mock(VcsRepoInfo.class);
+            when(project.getEffectiveVcsRepoInfo()).thenReturn(repo);
+            when(repo.getVcsConnection()).thenReturn(vcsConnection);
+            when(repo.getRepoWorkspace()).thenReturn("ws");
+            when(repo.getRepoSlug()).thenReturn("repo");
+            when(vcsConnection.getProviderType()).thenReturn(EVcsProvider.BITBUCKET_CLOUD);
+            when(authorizedClient.getLatestCommitHash("ws", "repo", "main")).thenReturn(tip);
+
+            assertThatThrownBy(() -> processor.process(request, ignored -> {}))
+                    .isInstanceOf(AnalysisLockedException.class);
+            verify(analysisLockService).acquireLockWithWait(eq(project), eq("main"), any(),
+                    eq(matching ? tip : "abcdef123456"), any(), any());
+        }
+
         @Test
         @DisplayName("should throw AnalysisLockedException when lock cannot be acquired")
         void shouldThrowAnalysisLockedExceptionWhenLockCannotBeAcquired() throws IOException {
@@ -542,9 +563,10 @@ class BranchAnalysisProcessorTest {
             verify(branchFileOperationsService).createOrUpdateProjectBranch(eq(project), eq(request), any());
             verify(branchDiffFetcher).fetchDiff(
                     any(), any(), any(), any(), any(), isNull(), any());
-            verify(branchIssueMappingService).mapCodeAnalysisIssuesToBranch(
+            var order = org.mockito.Mockito.inOrder(branchIssueReconciliationService, branchIssueMappingService);
+            order.verify(branchIssueReconciliationService).reconcileIssueLineNumbers(eq(rawDiff), anySet(), eq(savedBranch));
+            order.verify(branchIssueMappingService).mapCodeAnalysisIssuesToBranch(
                     anySet(), anySet(), eq(savedBranch), eq(project), eq(Set.of(40L, 41L, 42L)));
-            verify(branchIssueReconciliationService).reconcileIssueLineNumbers(eq(rawDiff), anySet(), eq(savedBranch));
             verify(branchIssueReconciliationService).reanalyzeCandidateIssues(
                     anySet(), anySet(), eq(savedBranch), eq(project), eq(request), eq(consumer),
                     eq(archiveContents), eq(rawDiff), eq(false), any());

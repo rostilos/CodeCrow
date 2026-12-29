@@ -312,14 +312,27 @@ public interface JobRepository extends JpaRepository<Job, Long> {
             @Param("threshold") OffsetDateTime threshold,
             Pageable pageable);
 
-    @Query("SELECT j FROM Job j WHERE " +
-            "j.triggerSource IN (org.rostilos.codecrow.core.model.job.JobTriggerSource.WEBHOOK, " +
-            "org.rostilos.codecrow.core.model.job.JobTriggerSource.PIPELINE) " +
-            "AND j.jobType IN (org.rostilos.codecrow.core.model.job.JobType.PR_ANALYSIS, " +
-            "org.rostilos.codecrow.core.model.job.JobType.BRANCH_ANALYSIS) " +
-            "AND j.status = org.rostilos.codecrow.core.model.job.JobStatus.RUNNING " +
-            "AND j.updatedAt < :threshold ORDER BY j.updatedAt ASC")
-    List<Job> findAbandonedRunningWebhookJobs(
+    // Failure only. Never add PR commands to the redispatch selector or claim.
+    String ABANDONED_WEBHOOK = """
+            j.updatedAt < :threshold AND (
+                (j.triggerSource IN (org.rostilos.codecrow.core.model.job.JobTriggerSource.WEBHOOK,
+                                     org.rostilos.codecrow.core.model.job.JobTriggerSource.PIPELINE)
+                 AND j.jobType IN (org.rostilos.codecrow.core.model.job.JobType.PR_ANALYSIS,
+                                   org.rostilos.codecrow.core.model.job.JobType.BRANCH_ANALYSIS)
+                 AND j.status = org.rostilos.codecrow.core.model.job.JobStatus.RUNNING)
+                OR (j.triggerSource = org.rostilos.codecrow.core.model.job.JobTriggerSource.WEBHOOK
+                    AND j.jobType IN (org.rostilos.codecrow.core.model.job.JobType.ANALYZE_COMMAND,
+                                      org.rostilos.codecrow.core.model.job.JobType.REVIEW_COMMAND)
+                    AND j.status IN ('PENDING', 'QUEUED', 'RUNNING')
+                    AND NOT EXISTS (SELECT l.id FROM AnalysisLock l
+                        WHERE l.project.id = j.project.id AND l.prNumber = j.prNumber
+                          AND l.analysisType = org.rostilos.codecrow.core.model.analysis.AnalysisLockType.PR_ANALYSIS
+                          AND l.expiresAt >= CURRENT_TIMESTAMP))
+            )
+            """;
+
+    @Query("SELECT j FROM Job j WHERE " + ABANDONED_WEBHOOK + " ORDER BY j.updatedAt")
+    List<Job> findAbandonedWebhookJobs(
             @Param("threshold") OffsetDateTime threshold,
             Pageable pageable);
 
@@ -354,14 +367,8 @@ public interface JobRepository extends JpaRepository<Job, Long> {
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Job j SET j.status = org.rostilos.codecrow.core.model.job.JobStatus.FAILED, " +
             "j.completedAt = :failedAt, j.updatedAt = :failedAt, j.errorMessage = :reason " +
-            "WHERE j.id = :jobId " +
-            "AND j.triggerSource IN (org.rostilos.codecrow.core.model.job.JobTriggerSource.WEBHOOK, " +
-            "org.rostilos.codecrow.core.model.job.JobTriggerSource.PIPELINE) " +
-            "AND j.jobType IN (org.rostilos.codecrow.core.model.job.JobType.PR_ANALYSIS, " +
-            "org.rostilos.codecrow.core.model.job.JobType.BRANCH_ANALYSIS) " +
-            "AND j.status = org.rostilos.codecrow.core.model.job.JobStatus.RUNNING " +
-            "AND j.updatedAt < :threshold")
-    int failAbandonedRunningWebhookJob(
+            "WHERE j.id = :jobId AND " + ABANDONED_WEBHOOK)
+    int failAbandonedWebhookJob(
             @Param("jobId") Long jobId,
             @Param("threshold") OffsetDateTime threshold,
             @Param("failedAt") OffsetDateTime failedAt,

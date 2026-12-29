@@ -149,11 +149,17 @@ public record IssueDTO (
     }
 
     public static IssueDTO fromEntity(CodeAnalysisIssue issue) {
+        var analysis = issue.getAnalysis();
+        return analysis == null ? fromIssue(issue, null, null, null, null)
+                : fromIssue(issue, analysis.getId(), analysis.getBranchName(), analysis.getPrNumber(), analysis.getCommitHash());
+    }
+
+    public static IssueDTO fromIssue(CodeAnalysisIssue issue, Long analysisId, String branchName,
+                                     Long prNumber, String commitHash) {
         String categoryStr = issue.getIssueCategory() != null 
             ? issue.getIssueCategory().name() 
             : IssueCategory.CODE_QUALITY.name();
         
-        var analysis = issue.getAnalysis();
         String title = issue.getTitle();
         if (title == null || title.isBlank()) {
             // Fallback: derive title from reason
@@ -176,15 +182,15 @@ public record IssueDTO (
                 issue.getLineNumber(),
                 null,
                 null,
-                analysis == null ? null : analysis.getBranchName(),
-                analysis == null || analysis.getPrNumber() == null ? null : String.valueOf(analysis.getPrNumber()),
+                branchName,
+                prNumber == null ? null : String.valueOf(prNumber),
                 issue.isResolved() ? "resolved" : "open",
                 issue.getCreatedAt(),
                 categoryStr,
                 // Detection info
-                analysis != null ? analysis.getId() : null,
-                analysis != null ? analysis.getPrNumber() : null,
-                analysis != null ? analysis.getCommitHash() : null,
+                analysisId,
+                prNumber,
+                commitHash,
                 issue.getCreatedAt(),
                 // Resolution info
                 issue.getResolvedDescription(),

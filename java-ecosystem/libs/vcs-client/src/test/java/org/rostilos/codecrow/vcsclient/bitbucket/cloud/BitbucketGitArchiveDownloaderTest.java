@@ -23,6 +23,18 @@ class BitbucketGitArchiveDownloaderTest {
     Path tempDirectory;
 
     @Test
+    void boundsOutputBeforeTheCommandExitsAndStillEnforcesTimeouts() {
+        var runner = new BitbucketGitArchiveDownloader.SystemGitCommandRunner("sh", java.time.Duration.ofSeconds(5));
+        assertThatThrownBy(() -> runner.run(tempDirectory, Map.of(),
+                List.of("-c", "head -c 67108865 /dev/zero; sleep 20")))
+                .isInstanceOf(IOException.class).hasMessageContaining("64 MiB");
+        var shortDeadline = new BitbucketGitArchiveDownloader.SystemGitCommandRunner(
+                "sh", java.time.Duration.ofMillis(200));
+        assertThatThrownBy(() -> shortDeadline.run(tempDirectory, Map.of(), List.of("-c", "exec 1>&-; sleep 10")))
+                .isInstanceOf(IOException.class).hasMessageContaining("Timed out");
+    }
+
+    @Test
     void createsDeterministicWorkingTreeArchiveWithoutLeakingTokenIntoArguments() throws Exception {
         RecordingRunner firstRunner = new RecordingRunner(false);
         RecordingRunner secondRunner = new RecordingRunner(false);
@@ -107,7 +119,7 @@ class BitbucketGitArchiveDownloaderTest {
         }
 
         @Override
-        public void run(
+        public String run(
                 Path workingDirectory,
                 Map<String, String> environment,
                 List<String> arguments
@@ -131,6 +143,7 @@ class BitbucketGitArchiveDownloaderTest {
                         "{\"name\":\"fixture\"}",
                         StandardCharsets.UTF_8);
             }
+            return "";
         }
     }
 }

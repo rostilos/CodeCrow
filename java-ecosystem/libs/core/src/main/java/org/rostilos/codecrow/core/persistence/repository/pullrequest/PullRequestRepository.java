@@ -1,6 +1,7 @@
 package org.rostilos.codecrow.core.persistence.repository.pullrequest;
 
 import org.rostilos.codecrow.core.model.pullrequest.PullRequest;
+import org.rostilos.codecrow.core.dto.pullrequest.PullRequestDTO;
 import org.rostilos.codecrow.core.model.pullrequest.PullRequestState;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -15,9 +16,7 @@ import java.util.Optional;
 @Repository
 public interface PullRequestRepository extends JpaRepository<PullRequest, Long> {
     List<PullRequest> findByProject_Id(Long workspaceId);
-    List<PullRequest> findByProject_IdOrderByPrNumberDesc(Long projectId);
-    @Query("""
-            SELECT pr FROM PullRequest pr
+    String PR_FILTER = """
             WHERE pr.project.id = :projectId
               AND (:prId IS NULL OR pr.id = :prId)
               AND (:prNumber IS NULL OR pr.prNumber = :prNumber)
@@ -26,10 +25,23 @@ public interface PullRequestRepository extends JpaRepository<PullRequest, Long> 
                    OR LOCATE(:search, LOWER(pr.sourceBranchName)) > 0
                    OR LOCATE(:search, LOWER(pr.targetBranchName)) > 0
                    OR LOCATE(:search, LOWER(pr.commitHash)) > 0)
-            ORDER BY pr.prNumber DESC NULLS LAST, pr.id DESC
-            """)
-    Page<PullRequest> searchProjectPullRequests(Long projectId, String search, Long prId, Long prNumber,
-                                               Pageable pageable);
+            """;
+
+    @Query(value = """
+            SELECT new org.rostilos.codecrow.core.dto.pullrequest.PullRequestDTO(
+                pr.id, pr.prNumber, pr.commitHash, pr.targetBranchName, pr.sourceBranchName,
+                a.analysisResult, a.highSeverityCount, a.mediumSeverityCount, a.lowSeverityCount,
+                a.infoSeverityCount, a.totalIssues)
+            FROM PullRequest pr LEFT JOIN CodeAnalysis a ON a.id = (
+                SELECT latest.id FROM CodeAnalysis latest
+                WHERE latest.project.id = pr.project.id AND latest.prNumber = pr.prNumber
+                  AND latest.status <> org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.PARTIAL
+                  AND latest.prVersion IS NOT NULL
+                ORDER BY latest.prVersion DESC, latest.id DESC LIMIT 1)
+            """ + PR_FILTER + " ORDER BY pr.prNumber DESC NULLS LAST, pr.id DESC",
+            countQuery = "SELECT COUNT(pr) FROM PullRequest pr " + PR_FILTER)
+    Page<PullRequestDTO> searchProjectPullRequests(Long projectId, String search, Long prId, Long prNumber,
+                                                  Pageable pageable);
 
     @Query(value = """
             SELECT COALESCE(pr.target_branch_name, 'unknown') AS "branchName",

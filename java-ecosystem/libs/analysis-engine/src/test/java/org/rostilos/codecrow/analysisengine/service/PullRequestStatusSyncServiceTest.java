@@ -87,6 +87,28 @@ class PullRequestStatusSyncServiceTest {
         verify(pullRequestRepository, never()).save(unknown);
     }
 
+    @Test
+    void incompleteAndRateLimitedBatchesLeaveUnknownStatesOpenWithoutIndividualRequests() throws Exception {
+        var merged = pullRequest(11L);
+        var unknown = pullRequest(12L);
+        when(project.getId()).thenReturn(1L);
+        when(pullRequestRepository.findByProject_IdAndState(1L, PullRequestState.OPEN))
+                .thenReturn(List.of(merged, unknown), List.of(unknown));
+        mockVcsInfo();
+        when(vcsClient.getPullRequestStates("ws", "repo", List.of(11L, 12L)))
+                .thenReturn(Optional.of(Map.of(11L, PullRequestState.MERGED)));
+        when(vcsClient.getPullRequestStates("ws", "repo", List.of(12L)))
+                .thenThrow(new org.rostilos.codecrow.vcsclient.VcsRateLimitException(
+                        429, "api", java.time.Instant.now(), null, false));
+        assertThat(service.syncOpenPullRequestStates(project, event -> {}).mergedPrNumbers()).containsExactly(11L);
+        assertThat(service.syncOpenPullRequestStates(project, event -> {}).failed()).isEqualTo(1);
+        assertThat(unknown.getState()).isEqualTo(PullRequestState.OPEN);
+        verify(pullRequestRepository, never()).save(unknown);
+        verify(vcsClient, never()).getPullRequestState(
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyLong());
+    }
+
     private void mockVcsInfo() {
         VcsRepoInfo repoInfo = mock(VcsRepoInfo.class);
         when(project.getEffectiveVcsRepoInfo()).thenReturn(repoInfo);

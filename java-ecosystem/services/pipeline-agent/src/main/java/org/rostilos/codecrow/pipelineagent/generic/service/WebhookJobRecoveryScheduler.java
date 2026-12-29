@@ -80,13 +80,13 @@ public class WebhookJobRecoveryScheduler {
         }
 
         OffsetDateTime abandonedThreshold = OffsetDateTime.now().minusMinutes(30);
-        List<Job> abandoned = jobService.findAbandonedRunningWebhookJobs(
+        List<Job> abandoned = jobService.findAbandonedWebhookJobs(
                 abandonedThreshold, 20);
         for (Job candidate : abandoned) {
-            if (!isSupportedWebhookAnalysis(candidate)) {
+            if (candidate == null || !(isSupportedWebhookAnalysis(candidate) || candidate.runsPrAnalysisCommand())) {
                 continue;
             }
-            if (!jobService.failAbandonedRunningWebhookJob(
+            if (!jobService.failAbandonedWebhookJob(
                     candidate.getId(), abandonedThreshold)) {
                 continue;
             }

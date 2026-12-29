@@ -6,24 +6,24 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import org.rostilos.codecrow.core.model.pullrequest.PullRequest;
+import jakarta.validation.Valid;
 import org.rostilos.codecrow.core.model.workspace.Workspace;
-import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.reconcile.ReconcileTask;
 import org.rostilos.codecrow.core.model.reconcile.ReconcileTaskStatus;
 import org.rostilos.codecrow.core.persistence.repository.reconcile.ReconcileTaskRepository;
 import org.rostilos.codecrow.core.persistence.repository.pullrequest.PullRequestRepository;
-import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisRepository;
 import org.rostilos.codecrow.core.service.QaDocDocumentService;
 import org.rostilos.codecrow.security.annotations.HasOwnerOrAdminRights;
 import org.rostilos.codecrow.security.annotations.IsWorkspaceReviewer;
 import org.rostilos.codecrow.security.annotations.IsWorkspaceMember;
 import org.rostilos.codecrow.webserver.analysis.dto.request.IssueStatusUpdateRequest;
+import org.rostilos.codecrow.webserver.analysis.dto.request.BulkStatusUpdateRequest;
+import org.rostilos.codecrow.webserver.analysis.dto.response.BulkStatusUpdateResponse;
 import org.rostilos.codecrow.webserver.analysis.dto.response.IssueStatusUpdateResponse;
 import org.rostilos.codecrow.webserver.analysis.dto.response.QaDocDocumentResponse;
+import org.rostilos.codecrow.webserver.analysis.service.AnalysisService;
 import org.rostilos.codecrow.webserver.analysis.service.PrChangeGraphService;
 import org.rostilos.codecrow.webserver.project.service.ProjectService;
 import org.rostilos.codecrow.webserver.workspace.service.WorkspaceService;
@@ -60,27 +60,26 @@ public class PullRequestController {
     private final WorkspaceService workspaceService;
     private final BranchRepository branchRepository;
     private final BranchIssueRepository branchIssueRepository;
-    private final CodeAnalysisRepository codeAnalysisRepository;
     private final ReconcileTaskRepository reconcileTaskRepository;
     private final QaDocDocumentService qaDocDocumentService;
     private final PrChangeGraphService changeGraphs;
+    private final AnalysisService analysisService;
 
     public PullRequestController(PullRequestRepository pullRequestRepository, ProjectService projectService,
                                  WorkspaceService workspaceService, BranchRepository branchRepository,
                                  BranchIssueRepository branchIssueRepository,
-                                 CodeAnalysisRepository codeAnalysisRepository,
                                  ReconcileTaskRepository reconcileTaskRepository,
                                  QaDocDocumentService qaDocDocumentService,
-                                 PrChangeGraphService changeGraphs) {
+                                 PrChangeGraphService changeGraphs, AnalysisService analysisService) {
         this.pullRequestRepository = pullRequestRepository;
         this.projectService = projectService;
         this.workspaceService = workspaceService;
         this.branchRepository = branchRepository;
         this.branchIssueRepository = branchIssueRepository;
-        this.codeAnalysisRepository = codeAnalysisRepository;
         this.reconcileTaskRepository = reconcileTaskRepository;
         this.qaDocDocumentService = qaDocDocumentService;
         this.changeGraphs = changeGraphs;
+        this.analysisService = analysisService;
     }
 
     @GetMapping("/{prNumber}/changed-areas")
@@ -112,24 +111,11 @@ public class PullRequestController {
             term = term.substring(1);
         }
         PageRequest pageable = pageRequest(page, pageSize);
-        Page<PullRequest> prPage = pullRequestRepository.searchProjectPullRequests(
+        Page<PullRequestDTO> prPage = pullRequestRepository.searchProjectPullRequests(
                 projectId, term, prId, prNumber, pageable);
 
-        // Single batch query for latest analysis per PR (replaces N+1 individual queries)
-        List<Long> prNumbers = prPage.getContent().stream()
-                .map(PullRequest::getPrNumber)
-                .toList();
-        Map<Long, CodeAnalysis> analysisByPr = prNumbers.isEmpty()
-                ? Map.of()
-                : codeAnalysisRepository.findLatestAnalysisForPrNumbers(projectId, prNumbers).stream()
-                        .collect(Collectors.toMap(CodeAnalysis::getPrNumber, Function.identity(), (a, b) -> a));
-
-        List<PullRequestDTO> pullRequestDTOs = prPage.getContent().stream()
-                .map(pr -> PullRequestDTO.fromPullRequestWithAnalysis(pr, analysisByPr.get(pr.getPrNumber())))
-                .toList();
-
         Map<String, Object> response = new HashMap<>();
-        response.put("content", pullRequestDTOs);
+        response.put("content", prPage.getContent());
         response.put("totalElements", prPage.getTotalElements());
         response.put("totalPages", prPage.getTotalPages());
         response.put("currentPage", pageable.getPageNumber() + 1);
@@ -193,27 +179,12 @@ public class PullRequestController {
         Project project = projectService.getProjectByWorkspaceAndNamespace(workspace.getId(), projectNamespace);
         Long projectId = project.getId();
 
-        List<PullRequest> pullRequestList = pullRequestRepository.findByProject_IdOrderByPrNumberDesc(projectId);
+        Map<String, List<PullRequestDTO>> grouped = pullRequestRepository
+                .searchProjectPullRequests(projectId, "", null, null, org.springframework.data.domain.Pageable.unpaged())
+                .stream().collect(Collectors.groupingBy(
+                        pr -> pr.targetBranchName() == null ? "unknown" : pr.targetBranchName()));
 
-        // Single batch query for latest analysis per PR (replaces N+1)
-        Map<Long, CodeAnalysis> analysisByPr = codeAnalysisRepository.findLatestAnalysisPerPrNumber(projectId).stream()
-                .collect(Collectors.toMap(CodeAnalysis::getPrNumber, Function.identity(), (a, b) -> a));
-
-        // Convert PRs to DTOs with analysis results, maintaining order within each group
-        Map<String, List<PullRequestDTO>> grouped = pullRequestList.stream()
-                .collect(Collectors.groupingBy(
-                        pr -> pr.getTargetBranchName() == null ? "unknown" : pr.getTargetBranchName(),
-                        Collectors.mapping(pr -> PullRequestDTO.fromPullRequestWithAnalysis(
-                                pr, analysisByPr.get(pr.getPrNumber())), Collectors.toList())
-                ));
-
-        // Include branches that have been analyzed but don't have PRs
-        List<Branch> analyzedBranches = branchRepository.findByProjectId(projectId).stream()
-                .filter(branch -> branch.getTotalIssues() > 0 || !branch.getIssues().isEmpty())
-                .toList();
-
-        for (Branch branch : analyzedBranches) {
-            String branchName = branch.getBranchName();
+        for (String branchName : branchRepository.findAnalyzedBranchNames(projectId)) {
             if (!grouped.containsKey(branchName)) {
                 grouped.put(branchName, Collections.emptyList());
             }
@@ -254,8 +225,8 @@ public class PullRequestController {
         String normalizedStatus = (status == null || status.isBlank()) ? "open" : status.toLowerCase();
         String normalizedSeverity = (severity == null || severity.isBlank() || "ALL".equalsIgnoreCase(severity)) ? null : severity.toUpperCase();
         String normalizedCategory = (category == null || category.isBlank() || "ALL".equalsIgnoreCase(category)) ? null : category.toUpperCase();
-        String normalizedFilePath = (filePath == null || filePath.isBlank()) ? null : filePath.toLowerCase();
-        String normalizedAuthor = (author == null || author.isBlank() || "ALL".equalsIgnoreCase(author)) ? null : author.toLowerCase();
+        String normalizedFilePath = (filePath == null || filePath.isBlank()) ? "" : filePath.toLowerCase(Locale.ROOT);
+        String normalizedAuthor = (author == null || author.isBlank() || "ALL".equalsIgnoreCase(author)) ? "" : author.toLowerCase(Locale.ROOT);
         
         // Parse date filters
         java.time.OffsetDateTime parsedDateFrom = null;
@@ -279,79 +250,16 @@ public class PullRequestController {
             }
         }
 
-        // Fetch all issues for the branch and filter in Java
-        // BranchIssue is now a full entity — all data is on the entity itself, no JOIN needed
-        List<BranchIssue> allBranchIssues = branchIssueRepository.findAllByBranchIdWithIssues(branch.getId());
-        
-        // Apply filters in Java using BranchIssue's own fields
-        final java.time.OffsetDateTime finalDateFrom = parsedDateFrom;
-        final java.time.OffsetDateTime finalDateTo = parsedDateTo;
-        
-        List<BranchIssue> filteredIssues = allBranchIssues.stream()
-            .filter(bi -> {
-                // Status filter
-                if ("open".equals(normalizedStatus) && bi.isResolved()) return false;
-                if ("resolved".equals(normalizedStatus) && !bi.isResolved()) return false;
-                // "all" passes everything
-                
-                // Severity filter — uses BranchIssue's own field
-                if (normalizedSeverity != null) {
-                    if (bi.getSeverity() == null) return false;
-                    if (!normalizedSeverity.equals(bi.getSeverity().name())) return false;
-                }
-                
-                // Category filter — uses BranchIssue's own field
-                if (normalizedCategory != null) {
-                    if (bi.getIssueCategory() == null) return false;
-                    if (!normalizedCategory.equals(bi.getIssueCategory().name())) return false;
-                }
-                
-                // File path filter (partial match, case insensitive)
-                if (normalizedFilePath != null) {
-                    if (bi.getFilePath() == null) return false;
-                    if (!bi.getFilePath().toLowerCase().contains(normalizedFilePath)) return false;
-                }
-                
-                // Author filter (case insensitive match on username)
-                if (normalizedAuthor != null) {
-                    if (bi.getVcsAuthorUsername() == null) return false;
-                    if (!bi.getVcsAuthorUsername().toLowerCase().contains(normalizedAuthor)) return false;
-                }
-                
-                // Date from filter
-                if (finalDateFrom != null && bi.getCreatedAt() != null) {
-                    if (bi.getCreatedAt().isBefore(finalDateFrom)) return false;
-                }
-                
-                // Date to filter
-                if (finalDateTo != null && bi.getCreatedAt() != null) {
-                    if (bi.getCreatedAt().isAfter(finalDateTo)) return false;
-                }
-                
-                return true;
-            })
-            .sorted((a, b) -> Long.compare(b.getId(), a.getId()))
-            .toList();
-        
-        long total = filteredIssues.size();
-        
-        // Apply pagination
-        int startIndex = (page - 1) * pageSize;
-        int endIndex = Math.min(startIndex + pageSize, filteredIssues.size());
-        
-        List<IssueDTO> pagedIssues = (startIndex < filteredIssues.size()) 
-            ? filteredIssues.subList(startIndex, endIndex).stream()
-                .map(IssueDTO::fromBranchIssue)
-                .toList()
-            : List.of();
-
-        Map<String, Object> response = new HashMap<>();
-        response.put("issues", pagedIssues);
-        response.put("total", total);
-        response.put("page", page);
-        response.put("pageSize", pageSize);
-
-        return ResponseEntity.ok(response);
+        Boolean resolved = switch (normalizedStatus) {
+            case "open" -> false;
+            case "resolved" -> true;
+            default -> null;
+        };
+        var issues = branchIssueRepository.searchBranchIssues(project.getId(), branch.getId(), resolved,
+                normalizedSeverity, normalizedCategory, normalizedFilePath, normalizedAuthor, parsedDateFrom, parsedDateTo,
+                PageRequest.of(page - 1, pageSize));
+        return ResponseEntity.ok(Map.of("issues", issues.map(IssueDTO::fromBranchIssue).getContent(),
+                "total", issues.getTotalElements(), "page", page, "pageSize", pageSize));
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -374,21 +282,8 @@ public class PullRequestController {
         Workspace workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
         Project project = projectService.getProjectByWorkspaceAndNamespace(workspace.getId(), projectNamespace);
 
-        Optional<BranchIssue> opt = branchIssueRepository.findById(issueId);
-        if (opt.isEmpty()) {
-            return ResponseEntity.notFound().build();
-        }
-
-        BranchIssue bi = opt.get();
-
-        // Validate that this issue belongs to a branch under the current project
-        if (bi.getBranch() == null
-                || bi.getBranch().getProject() == null
-                || !bi.getBranch().getProject().getId().equals(project.getId())) {
-            return ResponseEntity.notFound().build();
-        }
-
-        return ResponseEntity.ok(IssueDTO.fromBranchIssue(bi));
+        return ResponseEntity.of(branchIssueRepository.findProjectIssuesByIds(project.getId(), List.of(issueId))
+                .stream().findFirst().map(IssueDTO::fromBranchIssue));
     }
 
     /**
@@ -413,65 +308,7 @@ public class PullRequestController {
         Workspace workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
         Project project = projectService.getProjectByWorkspaceAndNamespace(workspace.getId(), projectNamespace);
 
-        Optional<BranchIssue> opt = branchIssueRepository.findById(issueId);
-        if (opt.isEmpty()) {
-            log.warn("updateBranchIssueStatus: BranchIssue not found for id={}", issueId);
-            return ResponseEntity.ok(IssueStatusUpdateResponse.failure(issueId, "Branch issue not found"));
-        }
-
-        BranchIssue bi = opt.get();
-
-        // Validate ownership
-        if (bi.getBranch() == null
-                || bi.getBranch().getProject() == null
-                || !bi.getBranch().getProject().getId().equals(project.getId())) {
-            return ResponseEntity.ok(IssueStatusUpdateResponse.failure(issueId, "Branch issue not found"));
-        }
-
-        java.time.OffsetDateTime now = java.time.OffsetDateTime.now();
-        bi.setResolved(request.isResolved());
-
-        if (request.isResolved()) {
-            bi.setResolvedAt(now);
-            bi.setResolvedBy("manual");
-            if (request.comment() != null && !request.comment().isBlank()) {
-                bi.setResolvedDescription(request.comment());
-            }
-            if (request.resolvedByPr() != null) {
-                bi.setResolvedInPrNumber(request.resolvedByPr());
-            }
-            if (request.resolvedCommitHash() != null && !request.resolvedCommitHash().isBlank()) {
-                bi.setResolvedInCommitHash(request.resolvedCommitHash());
-            }
-        } else {
-            // Re-opening — clear all resolution metadata
-            bi.setResolvedAt(null);
-            bi.setResolvedBy(null);
-            bi.setResolvedDescription(null);
-            bi.setResolvedInPrNumber(null);
-            bi.setResolvedInCommitHash(null);
-        }
-
-        branchIssueRepository.save(bi);
-        log.info("updateBranchIssueStatus: Saved BranchIssue id={}, isResolved={}", bi.getId(), bi.isResolved());
-
-        // Refresh aggregate counts on the parent Branch entity
-        Branch branch = bi.getBranch();
-        branch.updateIssueCounts();
-        branchRepository.save(branch);
-
-        return ResponseEntity.ok(IssueStatusUpdateResponse.success(
-                issueId,
-                request.isResolved(),
-                null,  // no analysis context for branch-local updates
-                null,  // no analysis result
-                branch.getTotalIssues(),
-                branch.getHighSeverityCount(),
-                branch.getMediumSeverityCount(),
-                branch.getLowSeverityCount(),
-                branch.getInfoSeverityCount(),
-                branch.getResolvedCount()
-        ));
+        return ResponseEntity.ok(analysisService.updateBranchIssueStatus(project.getId(), issueId, request));
     }
 
     /**
@@ -483,78 +320,14 @@ public class PullRequestController {
      */
     @PutMapping("/branches/issues/bulk-status")
     @IsWorkspaceReviewer
-    public ResponseEntity<Map<String, Object>> bulkUpdateBranchIssueStatus(
+    public ResponseEntity<BulkStatusUpdateResponse> bulkUpdateBranchIssueStatus(
             @PathVariable String workspaceSlug,
             @PathVariable String projectNamespace,
-            @RequestBody Map<String, Object> request
+            @Valid @RequestBody BulkStatusUpdateRequest request
     ) {
         Workspace workspace = workspaceService.getWorkspaceBySlug(workspaceSlug);
         Project project = projectService.getProjectByWorkspaceAndNamespace(workspace.getId(), projectNamespace);
-
-        @SuppressWarnings("unchecked")
-        List<Number> rawIds = (List<Number>) request.get("issueIds");
-        boolean isResolved = Boolean.TRUE.equals(request.get("isResolved"));
-        String comment = (String) request.get("comment");
-
-        int successCount = 0;
-        int failureCount = 0;
-        List<Long> failedIds = new java.util.ArrayList<>();
-        java.util.Set<Long> branchIdsToRefresh = new java.util.HashSet<>();
-        java.time.OffsetDateTime now = java.time.OffsetDateTime.now();
-
-        for (Number rawId : rawIds) {
-            Long issueId = rawId.longValue();
-            Optional<BranchIssue> opt = branchIssueRepository.findById(issueId);
-            if (opt.isEmpty()) {
-                failureCount++;
-                failedIds.add(issueId);
-                continue;
-            }
-
-            BranchIssue bi = opt.get();
-            // Validate ownership
-            if (bi.getBranch() == null
-                    || bi.getBranch().getProject() == null
-                    || !bi.getBranch().getProject().getId().equals(project.getId())) {
-                failureCount++;
-                failedIds.add(issueId);
-                continue;
-            }
-
-            bi.setResolved(isResolved);
-            if (isResolved) {
-                bi.setResolvedAt(now);
-                bi.setResolvedBy("manual");
-                if (comment != null && !comment.isBlank()) {
-                    bi.setResolvedDescription(comment);
-                }
-            } else {
-                bi.setResolvedAt(null);
-                bi.setResolvedBy(null);
-                bi.setResolvedDescription(null);
-                bi.setResolvedInPrNumber(null);
-                bi.setResolvedInCommitHash(null);
-            }
-
-            branchIssueRepository.save(bi);
-            branchIdsToRefresh.add(bi.getBranch().getId());
-            successCount++;
-        }
-
-        // Refresh aggregate counts on affected branches
-        for (Long branchId : branchIdsToRefresh) {
-            branchRepository.findByIdWithIssues(branchId).ifPresent(branch -> {
-                branch.updateIssueCounts();
-                branchRepository.save(branch);
-            });
-        }
-
-        Map<String, Object> response = new HashMap<>();
-        response.put("successCount", successCount);
-        response.put("failureCount", failureCount);
-        response.put("failedIds", failedIds);
-        response.put("newStatus", isResolved ? "resolved" : "open");
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(analysisService.updateBranchIssueStatuses(project.getId(), request));
     }
 
     /**

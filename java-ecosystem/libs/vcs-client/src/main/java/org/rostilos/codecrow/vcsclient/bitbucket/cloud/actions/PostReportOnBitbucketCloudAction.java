@@ -46,7 +46,9 @@ public class PostReportOnBitbucketCloudAction {
         LOGGER.info("Deleting existing reports on bitbucket cloud");
 
         try (Response response = authorizedOkHttpClient.newCall(req).execute()) {
-            // we dont need to validate the output here since most of the time this call will just return a 404
+            // A missing report is normal, a cooldown must stop publication.
+            org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(response,
+                    response.code() == 403 && response.body() != null ? response.peekBody(65_536).string() : "");
         }
     }
 

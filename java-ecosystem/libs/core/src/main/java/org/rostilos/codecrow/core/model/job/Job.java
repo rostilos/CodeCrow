@@ -140,6 +140,11 @@ public class Job {
     }
 
     // Helper methods
+    public boolean runsPrAnalysisCommand() {
+        return triggerSource == JobTriggerSource.WEBHOOK
+                && (jobType == JobType.ANALYZE_COMMAND || jobType == JobType.REVIEW_COMMAND);
+    }
+
     public void start() {
         this.status = JobStatus.RUNNING;
         this.startedAt = OffsetDateTime.now();
