@@ -7,6 +7,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.rostilos.codecrow.core.util.tracking.TrackingConfidence;
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.branch.BranchIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
@@ -487,6 +488,82 @@ class BranchIssueMappingServiceTest {
         service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 43L);
         verify(branchIssueRepository).saveAndFlush(existing);
         assertThat(existing.getOriginIssue()).isSameAs(latest);
+    }
+
+    @Test
+    void resolvedTrackedOriginSuppressesOldReplaysButAllowsOneLaterRecurrence() throws Exception {
+        var branch = branch(1L);
+        var files = Set.of("a.java");
+        var old = anchoredIssue(10L, "a.java", "Issue", "hash");
+        var latest = anchoredIssue(12L, "a.java", "Issue", "hash");
+        latest.setTrackedFromIssueId(old.getId());
+        var first = new CodeAnalysis();
+        first.setPrNumber(42L);
+        first.setPrVersion(1);
+        setId(first, 1L);
+        first.addIssue(old);
+        var last = new CodeAnalysis();
+        last.setPrNumber(42L);
+        last.setPrVersion(2);
+        setId(last, 2L);
+        last.addIssue(latest);
+        var closed = BranchIssue.fromCodeAnalysisIssue(old, branch);
+        closed.setResolved(true);
+        closed.setResolvedAt(last.getCreatedAt().plusSeconds(1));
+        var rows = new java.util.ArrayList<>(List.of(closed));
+        when(branchIssueRepository.findByBranchId(1L)).thenReturn(rows);
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 42L)).thenReturn(List.of(old, latest));
+        when(branchIssueRepository.saveAndFlush(any(BranchIssue.class))).thenAnswer(call -> {
+            BranchIssue saved = call.getArgument(0);
+            rows.add(saved);
+            return saved;
+        });
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 42L);
+        assertThat(rows).containsExactly(closed);
+        closed.setResolvedAt(last.getCreatedAt().minusSeconds(1));
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 42L);
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 42L);
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(1).getOriginIssue()).isSameAs(latest);
+        assertThat(rows.get(1).isResolved()).isFalse();
+        assertThat(closed.isResolved()).isTrue();
+        assertThat(closed.getContentFingerprint()).isNull();
+    }
+
+    @Test
+    void refreshKeepsVerifiedBranchLocationSeparateFromNewDetection() throws Exception {
+        var old = anchoredIssue(10L, "a.java", "Issue", "hash");
+        var latest = anchoredIssue(12L, "a.java", "Issue", "hash");
+        latest.setLineNumber(17);
+        var first = new CodeAnalysis();
+        setId(first, 1L);
+        first.addIssue(old);
+        var last = new CodeAnalysis();
+        setId(last, 2L);
+        last.setPrNumber(43L);
+        last.addIssue(latest);
+        var branch = branch(1L);
+        var existing = BranchIssue.fromCodeAnalysisIssue(old, branch);
+        existing.setCurrentLineNumber(81);
+        existing.setCurrentEndLineNumber(84);
+        existing.setCurrentScopeStartLine(75);
+        existing.setCurrentLineHash("verified");
+        existing.setLastVerifiedCommit("branch-head");
+        existing.setTrackingConfidence(TrackingConfidence.EXACT);
+        when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(existing));
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 43L)).thenReturn(List.of(latest));
+        service.mapCodeAnalysisIssuesToBranch(Set.of("a.java"), Set.of("a.java"), branch, project(1L), 43L);
+        assertThat(existing.getLineNumber()).isEqualTo(17);
+        assertThat(existing.getLine()).isEqualTo(81);
+        assertThat(existing.getCurrentEndLineNumber()).isEqualTo(84);
+        assertThat(existing.getCurrentScopeStartLine()).isEqualTo(75);
+        assertThat(existing.getCurrentLineHash()).isEqualTo("verified");
+        assertThat(existing.getLastVerifiedCommit()).isEqualTo("branch-head");
+        assertThat(existing.getTrackingConfidence()).isEqualTo(TrackingConfidence.EXACT);
+        latest.setFilePath("renamed.java");
+        existing.refreshFrom(latest);
+        assertThat(existing.getLine()).isEqualTo(17);
+        assertThat(existing.getLastVerifiedCommit()).isNull();
     }
 
     @Test

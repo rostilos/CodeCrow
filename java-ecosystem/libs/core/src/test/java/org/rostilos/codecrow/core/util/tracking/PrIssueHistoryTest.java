@@ -126,6 +126,28 @@ class PrIssueHistoryTest {
     }
 
     @Test
+    void nearbyUnanchoredTitlesLinkOnlyMatchingObservationsAcrossVersions() {
+        var old = issue(1, 10, 42, 1, "Missing   check");
+        var latest = issue(2, 10, 42, 2, "missing check");
+        old.setLineNumber(10);
+        var summaries = PrIssueHistory.summarize(List.of(latest, old));
+        assertThat(summaries).singleElement().satisfies(finding -> assertThat(finding.latest()).isSameAs(latest));
+        latest.getAnalysis().setPrVersion(1);
+        assertThat(PrIssueHistory.summarize(List.of(old, latest))).hasSize(2);
+        ReflectionTestUtils.setField(latest, "id", null);
+        assertThat(PrIssueHistory.summarize(List.of(old, latest))).hasSize(2);
+        latest.getAnalysis().setPrVersion(2);
+        latest.setTitle("Different defect");
+        assertThat(PrIssueHistory.summarize(List.of(old, latest))).hasSize(2);
+        latest.setTitle(old.getTitle());
+        latest.setLineNumber(12);
+        assertThat(PrIssueHistory.summarize(List.of(old, latest))).hasSize(2);
+        latest.setLineNumber(11);
+        latest.setLineHash("different source");
+        assertThat(PrIssueHistory.summarize(List.of(old, latest))).hasSize(2);
+    }
+
+    @Test
     void legacyUntitledFindingIsNotReopenedByAChangedLineOrAnEmptyReview() {
         String reason = "The update path does not verify the current workspace.";
         var old = issue(1, 10, 42, 1, reason);

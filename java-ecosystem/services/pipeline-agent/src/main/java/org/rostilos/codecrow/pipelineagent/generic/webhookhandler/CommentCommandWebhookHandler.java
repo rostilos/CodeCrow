@@ -697,11 +697,9 @@ public class CommentCommandWebhookHandler implements WebhookHandler {
             
             String sourceBranch = prData.sourceBranch();
             String targetBranch = prData.targetBranch();
-            String commitHash = prData.headCommit() != null
-                    ? prData.headCommit()
-                    : payload.commitHash();
-            
-            // Keep the target pin from the same response as the resolved source.
+            // Metadata fills gaps in the event, which may predate the current PR tips.
+            String commitHash = payload.commitHash() == null || payload.commitHash().isBlank()
+                    ? prData.headCommit() : payload.commitHash();
             JsonNode enrichedRawPayload = enrichBitbucketRawPayload(payload.rawPayload(), prData);
             
             log.info("Enriched Bitbucket payload: sourceBranch={}, targetBranch={}", sourceBranch, targetBranch);
@@ -746,7 +744,10 @@ public class CommentCommandWebhookHandler implements WebhookHandler {
         var prNode = enriched.withObject("/pullrequest");
         if (prData.title() != null) prNode.put("title", prData.title());
         if (prData.description() != null) prNode.put("description", prData.description());
-        prNode.withObject("/destination/commit").put("hash", prData.targetHeadCommit());
+        if (prNode.at("/destination/commit/hash").asText("").isBlank()
+                && prData.targetHeadCommit() != null && !prData.targetHeadCommit().isBlank()) {
+            prNode.withObject("/destination/commit").put("hash", prData.targetHeadCommit());
+        }
         return enriched;
     }
 

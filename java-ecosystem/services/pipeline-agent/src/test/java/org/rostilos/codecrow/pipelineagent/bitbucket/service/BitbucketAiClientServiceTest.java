@@ -127,6 +127,54 @@ class BitbucketAiClientServiceTest {
     }
 
     @Test
+    void matchingMetadataStillRequiresAPinnedRange() throws Exception {
+        request.commitHash = SOURCE.substring(0, 12);
+        request.targetCommitHash = TARGET;
+        when(client.getLatestCommitHash("ws", "repo", "feature")).thenReturn("c".repeat(40));
+        when(client.getPullRequest("ws", "repo", 7L)).thenReturn(
+                new VcsPullRequest(7, "provider", "", "feature", "main", TARGET, SOURCE, "OPEN", false, null));
+        var failure = new java.io.IOException("Pinned range unavailable");
+        when(client.getCommitRangeDiff("ws", "repo", TARGET, SOURCE)).thenThrow(failure);
+        assertThatThrownBy(this::review).hasCause(failure);
+        verify(client, never()).getPullRequestDiff(anyString(), anyString(), anyLong());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"cccccccccccccccccccccccccccccccccccccccc"})
+    void missingOrMovedMetadataCannotReplaceAnUnresolvedEvent(String current) throws Exception {
+        request.commitHash = SOURCE.substring(0, 12);
+        request.targetCommitHash = TARGET;
+        when(client.getLatestCommitHash("ws", "repo", "feature")).thenReturn("c".repeat(40));
+        when(client.getPullRequest("ws", "repo", 7L)).thenReturn(
+                new VcsPullRequest(7, "provider", "", "feature", "main", TARGET, current, "OPEN", false, null));
+        assertThatThrownBy(this::review).hasRootCauseMessage("Could not resolve pinned Bitbucket revision");
+        verify(client, never()).getCommitRangeDiff(anyString(), anyString(), anyString(), anyString());
+        verify(client, never()).getPullRequestDiff(anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void historicalDestinationIsResolvedByItsOwnPrefixAfterBranchMoves() throws Exception {
+        request.targetCommitHash = TARGET.substring(0, 12);
+        String moved = "c".repeat(40);
+        when(client.getLatestCommitHash("ws", "repo", "main")).thenReturn(moved);
+        when(client.getCommitHistory("ws", "repo", request.targetCommitHash, 1)).thenReturn(java.util.List.of(
+                new org.rostilos.codecrow.vcsclient.model.VcsCommit(TARGET, "", "", "", null, java.util.List.of())));
+        assertThat(review().getTargetHeadCommitHash()).isEqualTo(TARGET);
+        verify(client, never()).getPullRequest(anyString(), anyString(), anyLong());
+        verify(client).getCommitRangeDiff("ws", "repo", TARGET, SOURCE);
+    }
+
+    @Test
+    void limitedBranchLookupStopsBeforeMetadataOrDiffReads() throws Exception {
+        request.targetCommitHash = TARGET.substring(0, 12);
+        when(client.getLatestCommitHash("ws", "repo", "main")).thenThrow(limited);
+        assertThatThrownBy(this::review).hasCause(limited);
+        verify(client).getLatestCommitHash("ws", "repo", "main");
+        verifyNoMoreInteractions(client);
+    }
+
+    @Test
     void externalPipelinePayloadCannotInjectAWebhookTargetPin() throws Exception {
         var parsed = new ObjectMapper().readValue(
                 "{\"targetCommitHash\":\"" + TARGET + "\"}", PrProcessRequest.class);

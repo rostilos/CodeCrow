@@ -158,10 +158,10 @@ public class BitbucketReportingService implements VcsReportingService {
         } catch (IOException unavailable) {
             VcsRateLimitException.rethrowIfRateLimited(unavailable);
             if (placeholderCommentId == null) throw unavailable;
-            log.warn("Could not list previous reports, skipping cleanup and review-check publication: {}", unavailable.getMessage());
-            existing = Map.of("issues", List.of(), "review", List.of());
+            log.warn("Could not list previous reports, skipping cleanup, inline issues and review checks: {}", unavailable.getMessage());
+            existing = Map.of("review", List.of());
         }
-        for (String id : existing.get("issues")) {
+        for (String id : existing.getOrDefault("issues", List.of())) {
             if (id.equals(placeholderCommentId) || existing.get("review").contains(id)
                     || existing.getOrDefault("checks", List.of()).contains(id)) continue;
             try {
@@ -171,7 +171,7 @@ public class BitbucketReportingService implements VcsReportingService {
                 log.warn("Could not remove previous issue comment {}: {}", id, failed.getMessage());
             }
         }
-        postInlineIssueComments(action, pullRequestNumber, summary);
+        if (existing.containsKey("issues")) postInlineIssueComments(action, pullRequestNumber, summary);
 
         // Keep the previous report until its replacement has been acknowledged.
         postOrUpdateComment(action, existing.get("review"), markdownSummary, placeholderCommentId);

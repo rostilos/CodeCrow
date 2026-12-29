@@ -63,7 +63,6 @@ class BitbucketReportingServiceTest {
 
         analysis = new CodeAnalysis();
         project = mock(Project.class);
-        summary = mock(AnalysisSummary.class);
 
         VcsRepoInfo repoInfo = mock(VcsRepoInfo.class);
         VcsConnection connection = mock(VcsConnection.class);
@@ -74,7 +73,7 @@ class BitbucketReportingServiceTest {
         analysis.setCommitHash("head-sha");
 
         AnalysisSummary.IssueSummary issue = issue("src/App.java", 12, "Validate the caller");
-        when(summary.getIssues()).thenReturn(List.of(issue));
+        summary = org.mockito.Mockito.spy(AnalysisSummary.builder().withIssues(List.of(issue)).build());
         when(reportGenerator.createAnalysisSummary(analysis, 77L)).thenReturn(summary);
         when(reportGenerator.createMarkdownSummary(analysis, summary)).thenReturn("summary only");
         when(reportGenerator.createCodeInsightsReport(summary, analysis)).thenReturn(
@@ -147,7 +146,13 @@ class BitbucketReportingServiceTest {
         assertThat(grouped).hasSize(scenario.equals("read-failure") ? 0 : 1);
         if (!grouped.isEmpty()) assertThat(grouped.get(0).method()).isEqualTo(
                 scenario.equals("existing") ? "PUT" : scenario.equals("resolved") ? "DELETE" : "POST");
-        assertThat(requests).anyMatch(request -> request.method().equals("POST") && request.body().contains("\"inline\""));
+        if (scenario.equals("read-failure")) {
+            verify(summary, never()).getIssues();
+            assertThat(requests).noneMatch(request -> request.method().equals("POST"));
+            assertThat(requests).anyMatch(request -> request.method().equals("PUT") && request.path().endsWith("/comments/99"));
+        } else {
+            assertThat(requests).anyMatch(request -> request.method().equals("POST") && request.body().contains("\"inline\""));
+        }
         assertThat(requests).anyMatch(request -> request.path().endsWith("/commit/head-sha/reports/org.rostilos.codecrow"));
     }
 
@@ -190,6 +195,30 @@ class BitbucketReportingServiceTest {
                         "/2.0/repositories/workspace/repo/pullrequests/42/comments/99"));
 
         verify(reportGenerator, never()).createDetailedIssuesMarkdown(summary, false);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void bodyOnlyDeleteCooldownStopsAllPublication(boolean previousComment) {
+        List<String> calls = new ArrayList<>();
+        var http = new OkHttpClient.Builder().addInterceptor(chain -> {
+            var request = chain.request();
+            calls.add(request.method() + " " + request.url().encodedPath());
+            boolean limited = request.method().equals("DELETE");
+            String json = limited ? "API rate limit exceeded"
+                    : request.method().equals("GET") && previousComment
+                    ? "{\"values\":[{\"id\":70,\"content\":{\"raw\":\"[codecrow-inline-issue]: # old\"}}]}"
+                    : "{\"values\":[],\"id\":71}";
+            return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(limited ? 403 : 200).message("fixture")
+                    .body(ResponseBody.create(json, MediaType.get("application/json"))).build();
+        }).build();
+        when(vcsClientProvider.getHttpClient(org.mockito.ArgumentMatchers.any())).thenReturn(http);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                service.postAnalysisResults(analysis, project, 42L, 77L, "99"))
+                .isInstanceOf(org.rostilos.codecrow.vcsclient.VcsRateLimitException.class);
+        assertThat(calls.get(calls.size() - 1)).startsWith("DELETE ").endsWith(
+                previousComment ? "/comments/70" : "/reports/org.rostilos.codecrow");
     }
 
     @Test

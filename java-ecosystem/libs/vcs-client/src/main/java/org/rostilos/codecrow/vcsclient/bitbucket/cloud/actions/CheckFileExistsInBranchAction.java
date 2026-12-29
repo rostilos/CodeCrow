@@ -85,7 +85,7 @@ public class CheckFileExistsInBranchAction {
             if (i > 0) {
                 encoded.append("/");
             }
-            encoded.append(URLEncoder.encode(segments[i], StandardCharsets.UTF_8));
+            encoded.append(URLEncoder.encode(segments[i], StandardCharsets.UTF_8).replace("+", "%20"));
         }
         
         return encoded.toString();

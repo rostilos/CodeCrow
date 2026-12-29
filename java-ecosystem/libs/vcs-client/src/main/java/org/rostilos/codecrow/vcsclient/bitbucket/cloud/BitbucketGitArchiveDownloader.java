@@ -3,6 +3,7 @@ package org.rostilos.codecrow.vcsclient.bitbucket.cloud;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
@@ -18,7 +19,10 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -244,7 +248,14 @@ final class BitbucketGitArchiveDownloader {
         }
     }
 
+    static final class GitReadRejected extends IOException {
+        GitReadRejected(String message) {
+            super(message);
+        }
+    }
+
     static final class SystemGitCommandRunner implements GitCommandRunner {
+        private static final int MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
         private final String executable;
         private final Duration timeout;
 
@@ -263,19 +274,8 @@ final class BitbucketGitArchiveDownloader {
             command.add(executable);
             command.addAll(arguments);
 
-            Path output = Files.createTempFile("codecrow-git-output-", ".txt");
-            try {
-                return execute(workingDirectory, environment, command, output);
-            } finally {
-                Files.deleteIfExists(output);
-            }
-        }
-
-        private String execute(Path workingDirectory, Map<String, String> environment,
-                               List<String> command, Path output) throws IOException {
             ProcessBuilder processBuilder = new ProcessBuilder(command)
                     .directory(workingDirectory.toFile())
-                    .redirectOutput(output.toFile())
                     .redirectError(ProcessBuilder.Redirect.DISCARD);
             // An enclosing Git process must not redirect this job into another checkout.
             processBuilder.environment().keySet().removeAll(List.of("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
@@ -291,22 +291,35 @@ final class BitbucketGitArchiveDownloader {
                         "Git executable is unavailable for Bitbucket repository acquisition", exception);
             }
 
-            try {
-                if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                    stop(process);
-                    throw new IOException("Timed out acquiring Bitbucket repository snapshot");
+            // Drain the pipe while Git runs. One deadline covers both the output and process exit.
+            long deadline = System.nanoTime() + timeout.toNanos();
+            var output = new FutureTask<>(() -> {
+                try (var stream = process.getInputStream()) {
+                    return stream.readNBytes(MAX_OUTPUT_BYTES + 1);
                 }
+            });
+            Thread reader = new Thread(output, "bitbucket-git-output");
+            reader.setDaemon(true);
+            try {
+                reader.start();
+                byte[] bytes = output.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+                if (bytes.length > MAX_OUTPUT_BYTES) throw new GitReadRejected("Git read exceeds 64 MiB");
+                if (!process.waitFor(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) throw new TimeoutException();
                 if (process.exitValue() != 0) {
                     throw new IOException(
                             "Git command failed while acquiring Bitbucket repository snapshot"
                                     + " (exit " + process.exitValue() + ")");
                 }
-                if (Files.size(output) > 64L * 1024 * 1024) throw new IOException("Git read exceeds 64 MiB");
-                return Files.readString(output, StandardCharsets.UTF_8);
+                return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+            } catch (TimeoutException exception) {
+                throw new IOException("Timed out acquiring Bitbucket repository snapshot", exception);
+            } catch (ExecutionException exception) {
+                throw new IOException("Could not read Bitbucket Git output", exception.getCause());
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
-                stop(process);
                 throw new IOException("Interrupted while acquiring Bitbucket repository snapshot", exception);
+            } finally {
+                if (process.isAlive()) stop(process);
             }
         }
 

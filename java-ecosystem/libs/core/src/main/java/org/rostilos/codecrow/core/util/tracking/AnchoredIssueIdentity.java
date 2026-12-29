@@ -18,6 +18,8 @@ import java.util.function.Function;
  */
 public final class AnchoredIssueIdentity {
 
+    static final int DETAILED_REASON_LENGTH = 40;
+
     private AnchoredIssueIdentity() {
         // Utility class.
     }
@@ -98,12 +100,12 @@ public final class AnchoredIssueIdentity {
         Integer line = issue.getLine();
         Integer original = issue.getLineNumber();
         if (line == null || line == 0) line = original;
-        if (reason.length() < 40) {
+        if (reason.length() < DETAILED_REASON_LENGTH) {
             if (title.isEmpty() || line == null || line <= 1) return List.of();
             return List.of(prefix + "short:" + line + ":" + title);
         }
         List<String> keys = new ArrayList<>(3);
-        keys.add(prefix + "title:" + title);
+        if (!title.isBlank()) keys.add(prefix + "title:" + title);
         if (line != null && line > 1) keys.add(prefix + "line:" + line);
         if (original != null && original > 1 && !original.equals(line)) keys.add(prefix + "line:" + original);
         return keys;
@@ -132,8 +134,9 @@ public final class AnchoredIssueIdentity {
             var keys = new LinkedHashSet<String>();
             for (var issue : chain) {
                 keys.addAll(identities.apply(issue));
-                // A transient duplicate in model output has no independent persisted identity yet.
-                if (distinctReviews && issue.getId() != null && issue.getAnalysis() != null
+                // Only legacy untitled, unsaved observations can be duplicates within one review.
+                if (distinctReviews && (issue.getId() != null || issue.getTitle() != null && !issue.getTitle().isBlank())
+                        && issue.getAnalysis() != null
                         && issue.getAnalysis().getPrVersion() != null) {
                     reviews.add(issue.getAnalysis().getPrVersion());
                 }
@@ -166,7 +169,7 @@ public final class AnchoredIssueIdentity {
         return groups.stream().map(g -> g.versions).toList();
     }
 
-    private static String normalizeNarrative(String value) {
+    static String normalizeNarrative(String value) {
         if (value == null) {
             return "";
         }

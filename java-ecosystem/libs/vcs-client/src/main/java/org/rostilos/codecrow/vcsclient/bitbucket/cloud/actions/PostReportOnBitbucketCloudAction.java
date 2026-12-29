@@ -47,7 +47,8 @@ public class PostReportOnBitbucketCloudAction {
 
         try (Response response = authorizedOkHttpClient.newCall(req).execute()) {
             // A missing report is normal, a cooldown must stop publication.
-            org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(response, "");
+            org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(response,
+                    response.code() == 403 && response.body() != null ? response.peekBody(65_536).string() : "");
         }
     }
 

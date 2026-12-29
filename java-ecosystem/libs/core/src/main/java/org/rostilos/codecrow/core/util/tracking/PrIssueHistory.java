@@ -106,14 +106,21 @@ public final class PrIssueHistory {
                 ? issue.getContentFingerprint() : issue.getIssueFingerprint();
         String anchor = AnchoredIssueIdentity.forFingerprint(issue, fingerprint);
         if (anchor != null) keys.add(prefix + "anchor:" + path + "\0" + anchor);
-        var narratives = AnchoredIssueIdentity.narratives(issue);
-        for (String key : narratives) keys.add(prefix + "text:" + key);
-        if (anchor == null && narratives.isEmpty() && (issue.getTitle() == null || issue.getTitle().isBlank())
-                && issue.getReason() != null && !issue.getReason().isBlank()) {
-            // Legacy untitled reviews used a three-line bucket and the full reason.
+        for (String key : AnchoredIssueIdentity.narratives(issue)) keys.add(prefix + "text:" + key);
+        if ((issue.getLineHash() == null || issue.getLineHash().isBlank())
+                && (issue.getCodeSnippet() == null || issue.getCodeSnippet().isBlank())) {
+            String reason = AnchoredIssueIdentity.normalizeNarrative(issue.getReason());
+            String title = AnchoredIssueIdentity.normalizeNarrative(issue.getTitle());
             int line = issue.getLineNumber() == null ? 0 : issue.getLineNumber();
-            keys.add(prefix + "legacy:" + path + "\0" + line / 3 + ":" + issue.getSeverity()
-                    + ":" + issue.getReason().strip().toLowerCase(Locale.ROOT));
+            // Legacy PRs tracked detailed untitled findings across moves and short findings by line bucket.
+            if (title.isEmpty() && reason.length() >= AnchoredIssueIdentity.DETAILED_REASON_LENGTH) {
+                keys.add(prefix + "untitled:" + path + "\0" + reason);
+            } else if (reason.length() < AnchoredIssueIdentity.DETAILED_REASON_LENGTH
+                    && !reason.isBlank() && !reason.equals("no reason provided")
+                    && (title.isEmpty() || line > 1)) {
+                keys.add(prefix + "legacy:" + path + "\0" + line / 3 + ":" + issue.getSeverity()
+                        + ":" + title + "\0" + reason);
+            }
         }
         return keys;
     }

@@ -101,6 +101,8 @@ class BitbucketGitAnalysisTest {
             assertThat(nextStage.getFileContent("ws", "repo", "app.txt", root)).isEqualTo("old\n");
             assertThat(nextStage.getFileContent("ws", "repo", "app.txt", head)).isEqualTo("changed\n");
             assertThat(nextStage.getFileContent("ws", "repo", "missing", head)).isNull();
+            assertThat(nextStage.fileExists("ws", "repo", head, "missing")).isFalse();
+            assertThatThrownBy(() -> nextStage.fileExists("ws", "repo", head, "link")).isInstanceOf(IOException.class);
             assertThatThrownBy(() -> nextStage.getFileContent("ws", "repo", "link", head)).isInstanceOf(IOException.class);
             assertThatThrownBy(() -> nextStage.getFileContent("ws", "repo", "../app.txt", head)).isInstanceOf(IOException.class);
             for (String revision : List.of(head, target)) {

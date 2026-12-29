@@ -12,6 +12,7 @@ import org.rostilos.codecrow.core.util.tracking.ReconcilableIssue;
 import org.rostilos.codecrow.core.util.tracking.TrackingConfidence;
 
 import java.time.OffsetDateTime;
+import java.util.Objects;
 
 /**
  * Independent branch-level issue entity.
@@ -269,6 +270,20 @@ public class BranchIssue implements ReconcilableIssue {
 
     /** Replace detection data without changing the branch row, first detection or lifecycle. */
     public void refreshFrom(CodeAnalysisIssue cai) {
+        // Branch reconciliation owns verified and remapped positions on the same file and side.
+        boolean stillAtDetection = lastVerifiedCommit == null && trackingConfidence == null
+                && Objects.equals(currentLineNumber, lineNumber)
+                && Objects.equals(currentEndLineNumber, endLineNumber)
+                && Objects.equals(currentScopeStartLine, scopeStartLine)
+                && Objects.equals(currentLineHash, lineHash);
+        if (stillAtDetection || !Objects.equals(filePath, cai.getFilePath()) || getAnchorSide() != cai.getAnchorSide()) {
+            setLastVerifiedCommit(null);
+            setTrackingConfidence(null);
+            setCurrentLineNumber(cai.getLineNumber());
+            setCurrentLineHash(cai.getLineHash());
+            setCurrentEndLineNumber(cai.getEndLineNumber());
+            setCurrentScopeStartLine(cai.getScopeStartLine());
+        }
         setOriginIssue(cai);
 
         // Full data copy
@@ -302,14 +317,6 @@ public class BranchIssue implements ReconcilableIssue {
                 ? null
                 : AnchoredIssueIdentity.forBranchStorage(cai));
         setCodeSnippet(cai.getCodeSnippet());
-
-        // Initialize current position from detection position
-        setLastVerifiedCommit(null);
-        setTrackingConfidence(null);
-        setCurrentLineNumber(cai.getLineNumber());
-        setCurrentLineHash(cai.getLineHash());
-        setCurrentEndLineNumber(cai.getEndLineNumber());
-        setCurrentScopeStartLine(cai.getScopeStartLine());
 
         // Detection provenance
         setDetectionSource(cai.getDetectionSource());

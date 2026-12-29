@@ -93,6 +93,41 @@ class BitbucketCloudReadTest {
     }
 
     @Test
+    void gitFetchFailureRetainsPinnedFileAndExistenceFallbacksOnlyForSafePaths() throws Exception {
+        String commit = "c".repeat(40);
+        var git = new BitbucketGitArchiveDownloader("fixture", (dir, env, args) -> {
+            if (args.get(0).equals("fetch")) throw new IOException("unavailable");
+            return "";
+        });
+        try (var scope = new BitbucketCloudClient.GitScope()) {
+            var client = new BitbucketCloudClient(http(200, "pinned source", ""), null, git, scope);
+            assertThat(client.getFileContent("ws", "repo", "src/a + b.java", commit)).isEqualTo("pinned source");
+            assertThat(client.fileExists("ws", "repo", commit, "src/a + b.java")).isTrue();
+            assertThatThrownBy(() -> client.getFileContent("ws", "repo", "../unsafe", commit))
+                    .isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> client.fileExists("ws", "repo", commit, "src/../unsafe"))
+                    .isInstanceOf(IOException.class);
+            Thread.currentThread().interrupt();
+            try {
+                assertThatThrownBy(() -> client.getFileContent("ws", "repo", "safe", commit))
+                        .isInstanceOf(IOException.class);
+            } finally {
+                Thread.interrupted();
+            }
+            assertThat(calls).hasSize(2).allSatisfy(url ->
+                    assertThat(url.encodedPath()).endsWith("/src/" + commit + "/src/a%20%2B%20b.java"));
+        }
+    }
+
+    @Test
+    void unavailableOptionalHistoryDoesNotStartACommitRequestWithoutAGitScope() {
+        var client = client(429, "quota");
+        assertThatThrownBy(() -> client.getHistoryCommitDiff("ws", "repo", "f".repeat(40)))
+                .isInstanceOf(IOException.class).hasMessageContaining("Local Bitbucket history");
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
     void historyFallbackStopsAtBoundaryWithoutFetchingOlderPages() throws IOException {
         var client = client(200, """
                 {"values":[{"hash":"head"},{"hash":"base"},{"hash":"older"}],

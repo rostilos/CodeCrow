@@ -60,7 +60,7 @@ public class BitbucketCloudClient implements VcsClient {
 
         private BitbucketGitRepository repository(BitbucketGitArchiveDownloader git,
                                                   String workspace, String repo) throws IOException {
-            if (closed) throw new IOException("Bitbucket analysis has ended");
+            if (closed) throw new BitbucketGitArchiveDownloader.GitReadRejected("Bitbucket analysis has ended");
             var key = List.of(workspace, repo);
             if (!repositories.containsKey(key)) repositories.put(key, new BitbucketGitRepository(git, workspace, repo));
             return repositories.get(key);
@@ -105,7 +105,8 @@ public class BitbucketCloudClient implements VcsClient {
     }
 
     private static void fallback(String operation, IOException failure) throws IOException {
-        if (Thread.currentThread().isInterrupted()) throw failure;
+        if (Thread.currentThread().isInterrupted() || failure instanceof java.io.InterruptedIOException) throw failure;
+        org.rostilos.codecrow.vcsclient.VcsRateLimitException.rethrowIfRateLimited(failure);
         log.warn("Bitbucket local {} unavailable, using provider API: {}", operation, failure.getMessage());
     }
     
@@ -615,11 +616,18 @@ public class BitbucketCloudClient implements VcsClient {
     @Override
     public String getFileContent(String workspaceId, String repoIdOrSlug, String filePath, String branchOrCommit) throws IOException {
         if (gitScope != null && BitbucketGitRepository.isCommit(branchOrCommit)) {
-            return git(workspaceId, repoIdOrSlug).file(branchOrCommit, filePath);
+            BitbucketGitRepository.validateFilePath(filePath);
+            try {
+                return git(workspaceId, repoIdOrSlug).file(branchOrCommit, filePath);
+            } catch (BitbucketGitArchiveDownloader.GitReadRejected rejected) {
+                throw rejected;
+            } catch (IOException failure) {
+                fallback("file content", failure);
+            }
         }
         // Bitbucket Cloud raw file endpoint:
         // GET /repositories/{workspace}/{repo_slug}/src/{commit}/{path}
-        String encodedPath = URLEncoder.encode(filePath, StandardCharsets.UTF_8).replace("%2F", "/");
+        String encodedPath = URLEncoder.encode(filePath, StandardCharsets.UTF_8).replace("%2F", "/").replace("+", "%20");
         String url = API_BASE + "/repositories/" + workspaceId + "/" + repoIdOrSlug + "/src/" + branchOrCommit + "/" + encodedPath;
         
         Request request = new Request.Builder()
@@ -1232,7 +1240,14 @@ public class BitbucketCloudClient implements VcsClient {
             String filePath
     ) throws IOException {
         if (gitScope != null && BitbucketGitRepository.isCommit(branchOrCommit)) {
-            return git(workspaceId, repoIdOrSlug).exists(branchOrCommit, filePath);
+            BitbucketGitRepository.validateFilePath(filePath);
+            try {
+                return git(workspaceId, repoIdOrSlug).exists(branchOrCommit, filePath);
+            } catch (BitbucketGitArchiveDownloader.GitReadRejected rejected) {
+                throw rejected;
+            } catch (IOException failure) {
+                fallback("file existence", failure);
+            }
         }
         return new CheckFileExistsInBranchAction(httpClient).fileExists(
                 workspaceId, repoIdOrSlug, branchOrCommit, filePath);

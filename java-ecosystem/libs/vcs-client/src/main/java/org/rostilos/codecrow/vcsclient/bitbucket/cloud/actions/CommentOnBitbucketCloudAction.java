@@ -276,7 +276,8 @@ public class CommentOnBitbucketCloudAction {
             if (deleteResponse.isSuccessful()) {
                 LOGGER.debug("Deleted comment ID: {}", commentId);
             } else {
-                org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(deleteResponse, "");
+                org.rostilos.codecrow.vcsclient.VcsRateLimitException.check(deleteResponse,
+                        deleteResponse.code() == 403 && deleteResponse.body() != null ? deleteResponse.peekBody(65_536).string() : "");
                 LOGGER.debug("Failed to delete comment ID: {}", commentId);
             }
         }

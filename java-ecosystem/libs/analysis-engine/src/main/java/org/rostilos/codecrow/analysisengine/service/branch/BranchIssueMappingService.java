@@ -115,8 +115,21 @@ public class BranchIssueMappingService {
             var keys = identities(issue);
             var existing = finding.versions().stream().map(CodeAnalysisIssue::getId)
                     .filter(Objects::nonNull).map(origins::get).filter(Objects::nonNull).findFirst()
-                    .orElseGet(() -> keys.stream().map(active::get).filter(Objects::nonNull).findFirst().orElse(null));
+                    .orElse(null);
             Long analysisId = issue.getAnalysis() == null ? null : issue.getAnalysis().getId();
+            if (existing != null && existing.isResolved()) {
+                // A subsequent detection can recur without reopening the historical branch row.
+                if (analysisId == null || existing.getOriginAnalysisId() == null
+                        || analysisId <= existing.getOriginAnalysisId()
+                        || (existing.getResolvedAt() != null
+                            && !issue.getAnalysis().getCreatedAt().isAfter(existing.getResolvedAt()))) {
+                    continue;
+                }
+                existing = null;
+            }
+            if (existing == null) {
+                existing = keys.stream().map(active::get).filter(Objects::nonNull).findFirst().orElse(null);
+            }
             if (existing == null) {
                 // A full reconciliation may replay older merges after a branch-level resolution.
                 if (analysisId != null && keys.stream().anyMatch(key -> closedThrough.getOrDefault(key, 0L) >= analysisId)) {
@@ -129,8 +142,6 @@ public class BranchIssueMappingService {
                     existing.setContentFingerprint(AnchoredIssueIdentity.forBranchStorage(issue));
                 }
                 imported++;
-            } else if (existing.isResolved()) {
-                continue;
             } else if (issue.getId() != null && existing.getOriginIssue() != null
                     && issue.getId().equals(existing.getOriginIssue().getId())) {
                 if (existing.getSeverity() == issue.getSeverity()) continue;
@@ -151,7 +162,7 @@ public class BranchIssueMappingService {
             }
             branchIssueRepository.saveAndFlush(existing);
             if (issue.getId() != null) origins.put(issue.getId(), existing);
-            for (String key : keys) active.put(key, existing);
+            for (String key : identities(existing)) active.put(key, existing);
         }
         log.info("Imported {} findings into branch {}", imported, branch.getBranchName());
     }

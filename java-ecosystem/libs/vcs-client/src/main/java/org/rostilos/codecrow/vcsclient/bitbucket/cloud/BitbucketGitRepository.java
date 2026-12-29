@@ -174,14 +174,19 @@ final class BitbucketGitRepository implements AutoCloseable {
         return git.archive(checkout, revision, target);
     }
 
+    static void validateFilePath(String path) throws IOException {
+        if (path == null || path.isBlank() || path.contains("\\") || path.indexOf('\0') >= 0
+                || Arrays.stream(path.split("/", -1)).anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."))) {
+            throw new IOException("Unsafe Git path");
+        }
+    }
+
     boolean exists(String revision, String path) throws IOException {
         ensure(revision);
-        if (path == null || path.isBlank() || path.startsWith("/") || path.contains("\\")
-                || Arrays.asList(path.split("/", -1)).contains("..")) throw new IOException("Unsafe Git path");
         String entry = run("ls-tree", "-z", revision, "--", path);
         if (entry.isEmpty()) return false;
         if (!entry.startsWith("100") || !entry.endsWith("\t" + path + "\0")) {
-            throw new IOException("Expected a regular file in Git tree");
+            throw new BitbucketGitArchiveDownloader.GitReadRejected("Expected a regular file in Git tree");
         }
         return true;
     }

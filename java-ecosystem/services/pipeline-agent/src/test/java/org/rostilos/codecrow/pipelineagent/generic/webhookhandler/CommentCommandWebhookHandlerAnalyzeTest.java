@@ -134,8 +134,10 @@ class CommentCommandWebhookHandlerAnalyzeTest {
         assertThat(events).anySatisfy(event -> assertThat(event).containsEntry("state", "checking_cache"));
     }
 
-    @Test
-    void partialBitbucketCommentPassesBothPinsFromOneMetadataReadToReview() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullAndEmptySource
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"event", "metadata"})
+    void partialBitbucketCommentRetainsEventPinsAndFillsMissingPins(String scenario) throws Exception {
         var binding = mock(VcsRepoBinding.class);
         var connection = mock(VcsConnection.class);
         var vcs = mock(VcsClient.class);
@@ -148,11 +150,15 @@ class CommentCommandWebhookHandlerAnalyzeTest {
         String head = "a".repeat(40);
         String target = "b".repeat(40);
         when(vcs.getPullRequest("ws", "repo", 42)).thenReturn(new VcsPullRequest(
-                42, "Fix", "Details", "feature", "main", target, head, "open", false, null));
+                42, "Fix", "Details", "feature", "main",
+                "metadata".equals(scenario) ? target : "event".equals(scenario) ? "c".repeat(40) : scenario,
+                "metadata".equals(scenario) ? head : "d".repeat(40), "open", false, null));
         when(pullRequestAnalysisProcessor.process(any(), any(), eq(project))).thenReturn(Map.of("cached", true));
-        var raw = new ObjectMapper().readTree("{\"pullrequest\":{\"id\":42}}");
+        var raw = new ObjectMapper().readTree("metadata".equals(scenario) ? "{\"pullrequest\":{\"id\":42}}"
+                : "{\"pullrequest\":{\"id\":42,\"destination\":{\"commit\":{\"hash\":\"" + target + "\"}}}}");
+        var original = raw.deepCopy();
         var payload = new WebhookPayload(EVcsProvider.BITBUCKET_CLOUD, "pullrequest:comment_created",
-                "repo-123", "repo", "ws", "42", "feature", null, head, raw,
+                "repo-123", "repo", "ws", "42", "feature", null, "metadata".equals(scenario) ? null : head, raw,
                 analyzePayload().commentData(), "user-1", "johndoe");
 
         assertThat(handler.handle(payload, project, events::add).success()).isTrue();
@@ -162,7 +168,7 @@ class CommentCommandWebhookHandlerAnalyzeTest {
         assertThat(request.getValue().commitHash).isEqualTo(head);
         assertThat(request.getValue().targetCommitHash).isEqualTo(target);
         assertThat(request.getValue().targetBranchName).isEqualTo("main");
-        assertThat(raw.at("/pullrequest/destination").isMissingNode()).isTrue();
+        assertThat(raw).isEqualTo(original);
     }
 
     private WebhookPayload analyzePayload() {
