@@ -178,11 +178,7 @@ public class BitbucketCloudPullRequestWebhookHandler extends AbstractWebhookHand
             request.placeholderCommentId = placeholderCommentId;
             request.prAuthorId = payload.prAuthorId();
             request.prAuthorUsername = payload.prAuthorUsername();
-            // Extract PR title/description for QA auto-doc task ID extraction
-            if (payload.rawPayload() != null) {
-                request.prTitle = payload.rawPayload().path("pullrequest").path("title").asText(null);
-                request.prDescription = payload.rawPayload().path("pullrequest").path("description").asText(null);
-            }
+            BitbucketCloudWebhookParser.copyPullRequestMetadata(payload, request);
             // Pass the pre-acquired lock key to avoid double-locking in the processor
             request.preAcquiredLockKey = acquiredLockKey;
             

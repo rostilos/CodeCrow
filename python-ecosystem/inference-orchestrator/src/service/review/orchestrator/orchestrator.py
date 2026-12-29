@@ -26,6 +26,7 @@ from utils.prompts.prompt_builder import PromptBuilder
 
 from service.review.orchestrator.reconciliation import (
     reconcile_previous_issues,
+    suppress_closed_duplicates,
     issues_are_conservative_duplicates,
     deduplicate_cross_batch_issues,
     deduplicate_final_issues,
@@ -960,6 +961,11 @@ class MultiStageReviewOrchestrator:
             # superseded historical IDs.
             active_issues, resolved_lifecycle_issues = _partition_issue_lifecycle(
                 file_issues
+            )
+            # Cross-file findings arrive after reconciliation and may recreate an earlier fix.
+            active_issues = suppress_closed_duplicates(
+                active_issues, [*(request.previousCodeAnalysisIssues or ()), *resolved_lifecycle_issues],
+                candidate_ledger,
             )
             pre_dedup_count = len(active_issues)
             if not active_issues:

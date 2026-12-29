@@ -39,7 +39,7 @@ final class BitbucketGitArchiveDownloader {
 
     @FunctionalInterface
     interface GitCommandRunner {
-        void run(Path workingDirectory, Map<String, String> environment, List<String> arguments)
+        String run(Path workingDirectory, Map<String, String> environment, List<String> arguments)
                 throws IOException;
     }
 
@@ -59,10 +59,36 @@ final class BitbucketGitArchiveDownloader {
     }
 
     long download(String workspace, String repository, String ref, Path targetFile) throws IOException {
+        validateRef(ref);
+        Path checkout = initialize(workspace, repository);
+        try {
+            run(checkout, List.of("fetch", "--quiet", "--no-tags", "--depth=1", "origin", ref));
+            return archive(checkout, "FETCH_HEAD", targetFile);
+        } finally {
+            deleteRecursively(checkout);
+        }
+    }
+
+    Path initialize(String workspace, String repository) throws IOException {
         validateIdentifier("workspace", workspace);
         validateIdentifier("repository", repository);
-        validateRef(ref);
+        Path checkout = Files.createTempDirectory("codecrow-bitbucket-snapshot-");
+        try {
+            run(checkout, List.of("init", "--quiet"));
+            run(checkout, List.of("remote", "add", "origin", repositoryUrl(workspace, repository)));
+            return checkout;
+        } catch (IOException | RuntimeException failure) {
+            deleteRecursively(checkout);
+            throw failure;
+        }
+    }
 
+    String run(Path checkout, List<String> arguments) throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Git read cancelled");
+        return commandRunner.run(checkout, gitEnvironment(), arguments);
+    }
+
+    long archive(Path checkout, String revision, Path targetFile) throws IOException {
         Path absoluteTarget = targetFile.toAbsolutePath().normalize();
         Path targetDirectory = absoluteTarget.getParent();
         if (targetDirectory == null) {
@@ -70,28 +96,17 @@ final class BitbucketGitArchiveDownloader {
         }
         Files.createDirectories(targetDirectory);
 
-        Path checkout = Files.createTempDirectory("codecrow-bitbucket-snapshot-");
         Path partialArchive = Files.createTempFile(
                 targetDirectory, absoluteTarget.getFileName().toString() + ".", ".partial");
 
         try {
-            Map<String, String> environment = gitEnvironment();
-            commandRunner.run(checkout, environment, List.of("init", "--quiet"));
-            commandRunner.run(checkout, environment, List.of(
-                    "remote", "add", "origin", repositoryUrl(workspace, repository)));
-            commandRunner.run(checkout, environment, List.of(
-                    "fetch", "--quiet", "--no-tags", "--depth=1", "origin", ref));
-            commandRunner.run(checkout, environment, List.of(
-                    "checkout", "--quiet", "--detach", "FETCH_HEAD"));
-
+            run(checkout, List.of("checkout", "--quiet", "--force", "--detach", revision));
             writeWorkingTreeArchive(checkout, partialArchive);
             moveCompletedArchive(partialArchive, absoluteTarget);
             return Files.size(absoluteTarget);
         } catch (IOException | RuntimeException exception) {
             Files.deleteIfExists(partialArchive);
             throw exception;
-        } finally {
-            deleteRecursively(checkout);
         }
     }
 
@@ -101,11 +116,30 @@ final class BitbucketGitArchiveDownloader {
 
         Map<String, String> environment = new LinkedHashMap<>();
         environment.put("GIT_TERMINAL_PROMPT", "0");
+        environment.put("GIT_CONFIG_NOSYSTEM", "1");
+        environment.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        environment.put("GIT_LITERAL_PATHSPECS", "1");
         environment.put("GIT_CONFIG_COUNT", "1");
         environment.put("GIT_CONFIG_KEY_0", "http.https://bitbucket.org/.extraHeader");
         environment.put("GIT_CONFIG_VALUE_0", "Authorization: Basic " + basicCredential);
         environment.put("GIT_LFS_SKIP_SMUDGE", "1");
         return environment;
+    }
+
+    String branchHead(String workspace, String repository, String branch) throws IOException {
+        validateRef(branch);
+        String ref = "refs/heads/" + branch;
+        Path checkout = initialize(workspace, repository);
+        try {
+            String result = run(checkout, List.of("ls-remote", "--exit-code", "--heads", "origin", ref));
+            String[] parts = result.strip().split("\\t", 2);
+            if (parts.length != 2 || !ref.equals(parts[1]) || !BitbucketGitRepository.isCommit(parts[0])) {
+                throw new IOException("Bitbucket branch tip unavailable");
+            }
+            return parts[0];
+        } finally {
+            deleteRecursively(checkout);
+        }
     }
 
     private static String repositoryUrl(String workspace, String repository) {
@@ -182,7 +216,7 @@ final class BitbucketGitArchiveDownloader {
         }
     }
 
-    private static void deleteRecursively(Path root) {
+    static void deleteRecursively(Path root) {
         if (root == null || !Files.exists(root)) {
             return;
         }
@@ -210,17 +244,17 @@ final class BitbucketGitArchiveDownloader {
         }
     }
 
-    private static final class SystemGitCommandRunner implements GitCommandRunner {
+    static final class SystemGitCommandRunner implements GitCommandRunner {
         private final String executable;
         private final Duration timeout;
 
-        private SystemGitCommandRunner(String executable, Duration timeout) {
+        SystemGitCommandRunner(String executable, Duration timeout) {
             this.executable = executable;
             this.timeout = timeout;
         }
 
         @Override
-        public void run(
+        public String run(
                 Path workingDirectory,
                 Map<String, String> environment,
                 List<String> arguments
@@ -229,10 +263,24 @@ final class BitbucketGitArchiveDownloader {
             command.add(executable);
             command.addAll(arguments);
 
+            Path output = Files.createTempFile("codecrow-git-output-", ".txt");
+            try {
+                return execute(workingDirectory, environment, command, output);
+            } finally {
+                Files.deleteIfExists(output);
+            }
+        }
+
+        private String execute(Path workingDirectory, Map<String, String> environment,
+                               List<String> command, Path output) throws IOException {
             ProcessBuilder processBuilder = new ProcessBuilder(command)
                     .directory(workingDirectory.toFile())
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectOutput(output.toFile())
                     .redirectError(ProcessBuilder.Redirect.DISCARD);
+            // An enclosing Git process must not redirect this job into another checkout.
+            processBuilder.environment().keySet().removeAll(List.of("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+                    "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR"));
             processBuilder.environment().putAll(environment);
 
             Process process;
@@ -245,7 +293,7 @@ final class BitbucketGitArchiveDownloader {
 
             try {
                 if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                    process.destroyForcibly();
+                    stop(process);
                     throw new IOException("Timed out acquiring Bitbucket repository snapshot");
                 }
                 if (process.exitValue() != 0) {
@@ -253,11 +301,18 @@ final class BitbucketGitArchiveDownloader {
                             "Git command failed while acquiring Bitbucket repository snapshot"
                                     + " (exit " + process.exitValue() + ")");
                 }
+                if (Files.size(output) > 64L * 1024 * 1024) throw new IOException("Git read exceeds 64 MiB");
+                return Files.readString(output, StandardCharsets.UTF_8);
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
-                process.destroyForcibly();
+                stop(process);
                 throw new IOException("Interrupted while acquiring Bitbucket repository snapshot", exception);
             }
+        }
+
+        private void stop(Process process) {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+            process.destroyForcibly();
         }
     }
 }

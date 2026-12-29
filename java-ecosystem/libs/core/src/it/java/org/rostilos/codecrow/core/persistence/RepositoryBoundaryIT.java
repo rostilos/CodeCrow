@@ -503,8 +503,8 @@ class RepositoryBoundaryIT {
                 var history = switch (lookup) {
                     case "fileIssues" -> issues.findByProjectIdAndFilePath(source[1], "file.java");
                     case "branchIssues" -> issues.findByProjectIdAndBranchNameAndFilePath(source[1], "main", "file.java");
-                    case "prIssues" -> issues.findByProjectIdAndPrNumberAndFilePathNewestFirst(source[1], 9L, "file.java");
-                    case "multiPrIssues" -> issues.findByProjectIdAndPrNumberInAndFilePathNewestFirst(source[1], java.util.Set.of(9L), "file.java");
+                    case "prIssues" -> issues.findByProjectIdAndPrNumber(source[1], 9L);
+                    case "multiPrIssues" -> issues.findByProjectIdAndPrNumberIn(source[1], java.util.Set.of(9L));
                     default -> throw new AssertionError(lookup);
                 };
                 assertThat(history).hasSize(30).allSatisfy(issue -> {

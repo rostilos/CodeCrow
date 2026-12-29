@@ -36,6 +36,10 @@ class LocalRepoClientTest {
         assertThat(missing.changed()).isFalse();
         assertThat(missing.deleted()).isFalse();
         assertThat(missing.reason()).contains("pinned target inventory");
+        assertThatThrownBy(() -> client.getBranchFileContent("team", "repo", "main", "missing.ts"))
+                .isInstanceOf(java.nio.file.NoSuchFileException.class);
+        assertThatThrownBy(() -> client.getDirectoryByPath("team", "repo", "main", "missing"))
+                .isInstanceOf(java.nio.file.NoSuchFileException.class);
         assertThat(client.getReviewFileContent("team", "repo", "added.ts").content()).isEqualTo("proposed");
         assertThat(client.getReviewFileContent("team", "repo", "existing.ts").content()).isEqualTo("target");
         assertThat(client.getReviewFileContent("team", "repo", "deleted.ts").deleted()).isTrue();

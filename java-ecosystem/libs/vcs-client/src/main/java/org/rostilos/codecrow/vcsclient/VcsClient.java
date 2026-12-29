@@ -233,6 +233,12 @@ public interface VcsClient {
             long pullRequestNumber
     ) throws IOException;
 
+    /** A merge event can also identify the exact target branch transition. */
+    default String getMergedPullRequestDiff(String workspace, String repo, long number,
+                                             String previous, String head) throws IOException {
+        return getPullRequestDiff(workspace, repo, number);
+    }
+
     /**
      * Get the unified diff for one commit.
      */
@@ -241,6 +247,11 @@ public interface VcsClient {
             String repoIdOrSlug,
             String commitHash
     ) throws IOException;
+
+    /** Repeated reads for history enrichment and aggregation may require an already acquired local object. */
+    default String getHistoryCommitDiff(String workspace, String repo, String hash) throws IOException {
+        return getCommitDiff(workspace, repo, hash);
+    }
 
     /**
      * Get the unified diff between two commits.
@@ -286,12 +297,22 @@ public interface VcsClient {
         if (pullRequest.merged()) {
             return Optional.of(PullRequestState.MERGED);
         }
-        return switch (pullRequest.state().toLowerCase()) {
+        return pullRequestState(pullRequest.state());
+    }
+
+    static Optional<PullRequestState> pullRequestState(String state) {
+        return switch (state.toLowerCase(java.util.Locale.ROOT)) {
             case "open", "opened" -> Optional.of(PullRequestState.OPEN);
             case "closed", "declined", "superseded" -> Optional.of(PullRequestState.DECLINED);
             case "merged" -> Optional.of(PullRequestState.MERGED);
             default -> Optional.empty();
         };
+    }
+
+    /** Empty optional means this provider only supports individual state reads. */
+    default Optional<java.util.Map<Long, PullRequestState>> getPullRequestStates(
+            String workspace, String repo, List<Long> numbers) throws IOException {
+        return Optional.empty();
     }
 
     /**
@@ -304,6 +325,12 @@ public interface VcsClient {
      */
     default List<VcsCommit> getCommitHistory(String workspaceId, String repoIdOrSlug, String branchOrCommit, int limit) throws IOException {
         throw new UnsupportedOperationException("Commit history not supported by this provider");
+    }
+
+    /** Newest first, including the boundary when it is reachable within the requested window. */
+    default List<VcsCommit> getCommitHistoryUntil(String workspace, String repo, String head,
+                                                  String boundary, int limit) throws IOException {
+        return getCommitHistory(workspace, repo, head, limit);
     }
 
     /**

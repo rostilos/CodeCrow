@@ -150,7 +150,7 @@ class BranchCommitServiceTest {
         VcsConnection conn = new VcsConnection();
         when(vcsClientProvider.getClient(conn)).thenReturn(vcsClient);
 
-        when(vcsClient.getCommitHistory("ws", "repo", "main", 1000))
+        when(vcsClient.getCommitHistoryUntil("ws", "repo", "new3", "old-head", 1000))
                 .thenReturn(List.of(
                         commit("new3"), commit("new2"), commit("new1"), commit("old-head")
                 ));
@@ -178,7 +178,7 @@ class BranchCommitServiceTest {
         VcsConnection conn = new VcsConnection();
         when(vcsClientProvider.getClient(conn)).thenReturn(vcsClient);
 
-        when(vcsClient.getCommitHistory("ws", "repo", "main", 1000))
+        when(vcsClient.getCommitHistoryUntil("ws", "repo", "new1", "old-head", 1000))
                 .thenReturn(List.of(commit("new1"), commit("old-head")));
 
         when(analyzedCommitService.filterUnanalyzed(
@@ -203,7 +203,7 @@ class BranchCommitServiceTest {
 
         VcsConnection conn = new VcsConnection();
         when(vcsClientProvider.getClient(conn)).thenReturn(vcsClient);
-        when(vcsClient.getCommitHistory("ws", "repo", "main", 1000))
+        when(vcsClient.getCommitHistoryUntil("ws", "repo", "new-head", "old-head", 1000))
                 .thenReturn(null);
 
         CommitRangeContext ctx = service.resolveCommitRange(project, conn, "main", "new-head");
@@ -224,7 +224,7 @@ class BranchCommitServiceTest {
 
         VcsConnection conn = new VcsConnection();
         when(vcsClientProvider.getClient(conn)).thenReturn(vcsClient);
-        when(vcsClient.getCommitHistory("ws", "repo", "main", 1000))
+        when(vcsClient.getCommitHistoryUntil("ws", "repo", "new-head", "old-head", 1000))
                 .thenReturn(List.of());
 
         CommitRangeContext ctx = service.resolveCommitRange(project, conn, "main", "new-head");
@@ -244,7 +244,7 @@ class BranchCommitServiceTest {
         VcsConnection conn = new VcsConnection();
         when(vcsClientProvider.getClient(conn)).thenReturn(vcsClient);
 
-        when(vcsClient.getCommitHistory("ws", "repo", "main", 1000))
+        when(vcsClient.getCommitHistoryUntil("ws", "repo", "c3", "very-old-head", 1000))
                 .thenReturn(List.of(commit("c3"), commit("c2"), commit("c1")));
 
         CommitRangeContext ctx = service.resolveCommitRange(project, conn, "main", "c3");
@@ -264,7 +264,7 @@ class BranchCommitServiceTest {
 
         VcsConnection conn = new VcsConnection();
         when(vcsClientProvider.getClient(conn)).thenReturn(vcsClient);
-        when(vcsClient.getCommitHistory(anyString(), anyString(), anyString(), anyInt()))
+        when(vcsClient.getCommitHistoryUntil(anyString(), anyString(), anyString(), anyString(), anyInt()))
                 .thenThrow(new RuntimeException("VCS API down"));
 
         CommitRangeContext ctx = service.resolveCommitRange(project, conn, "main", "new-head");

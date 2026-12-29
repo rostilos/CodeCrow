@@ -54,12 +54,15 @@ public class BranchArchiveService {
         private final Long projectId;
         private final Acquisition previous;
         private final org.rostilos.codecrow.vcsclient.VcsRequestContext context;
+        private final VcsClientProvider.RepositoryScope repositories;
         private final Map<ArchiveKey, Path> archives = new HashMap<>();
         private final Map<ArchiveKey, IOException> unavailable = new HashMap<>();
 
         private Acquisition(Long projectId, Acquisition previous) {
             this.projectId = projectId;
             this.previous = previous;
+            this.repositories = previous != null && projectId != null && projectId.equals(previous.projectId)
+                    ? null : vcsClientProvider.openRepositoryScope();
             this.context = new org.rostilos.codecrow.vcsclient.VcsRequestContext(projectId, null, null);
         }
 
@@ -101,6 +104,7 @@ public class BranchArchiveService {
                 try { Files.deleteIfExists(archive); }
                 catch (IOException failure) { log.warn("Could not remove request archive {}", archive); }
             }
+            if (repositories != null) repositories.close();
             context.close();
         }
     }

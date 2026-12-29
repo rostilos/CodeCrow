@@ -9,6 +9,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.rostilos.codecrow.core.model.branch.Branch;
 import org.rostilos.codecrow.core.model.branch.BranchIssue;
+import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueCategory;
 import org.rostilos.codecrow.core.model.codeanalysis.IssueScope;
@@ -21,7 +22,6 @@ import org.rostilos.codecrow.core.util.tracking.IssueFingerprint;
 
 import java.lang.reflect.Field;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,7 +57,7 @@ class BranchIssueMappingServiceTest {
         removed.setAnchorSide(org.rostilos.codecrow.core.model.codeanalysis.IssueAnchorSide.BASE);
         var head = new CodeAnalysisIssue(); setId(head, 11L); head.setFilePath("deleted.py");
         head.setSeverity(IssueSeverity.HIGH);
-        org.mockito.Mockito.lenient().when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberAndFilePathNewestFirst(7L, 9L, "deleted.py"))
+        org.mockito.Mockito.lenient().when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(7L, 9L))
                 .thenReturn(List.of(removed, head));
         service.mapCodeAnalysisIssuesToBranch(Set.of("deleted.py"), Set.of(), branch, project, 9L);
         var captured = org.mockito.ArgumentCaptor.forClass(BranchIssue.class);
@@ -75,8 +75,6 @@ class BranchIssueMappingServiceTest {
             setId(branch, 1L);
             Project project = new Project();
             setId(project, 1L);
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-
             service.mapCodeAnalysisIssuesToBranch(Set.of(), Set.of(), branch, project);
 
             verifyNoInteractions(codeAnalysisIssueRepository);
@@ -89,13 +87,12 @@ class BranchIssueMappingServiceTest {
             branch.setBranchName("main");
             Project project = new Project();
             setId(project, 1L);
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
 
             // changedFiles has "a.java" but filesExistingInBranch doesn't
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("a.java"), Set.of("b.java"), branch, project);
 
-            verify(codeAnalysisIssueRepository).findByProjectIdAndBranchNameAndFilePath(1L, "main", "a.java");
+            verify(codeAnalysisIssueRepository).findDirectPushIssues(1L, "main", null);
             verify(branchIssueRepository, never()).saveAndFlush(any());
         }
 
@@ -116,24 +113,17 @@ class BranchIssueMappingServiceTest {
             setId(existingBi, 100L);
             existingBi.setSeverity(IssueSeverity.MEDIUM);
 
-            // Pre-load: branch issue is already linked to origin issue 42
-            // Simulate: the origin ID 42 is linked
-            BranchIssue linkedBi = mock(BranchIssue.class);
-            CodeAnalysisIssue originIssue = new CodeAnalysisIssue();
-            setId(originIssue, 42L);
-            when(linkedBi.getOriginIssue()).thenReturn(originIssue);
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(linkedBi));
-
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(1L, "main", "a.java"))
-                    .thenReturn(List.of(issue));
-            when(branchIssueRepository.findByBranchIdAndOriginIssueId(1L, 42L))
-                    .thenReturn(Optional.of(existingBi));
+            issue.setFilePath("a.java");
+            existingBi.setOriginIssue(issue);
+            when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(existingBi));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(issue));
 
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("a.java"), Set.of("a.java"), branch, project);
 
             // Should update severity on existing branch issue
-            verify(branchIssueRepository).findByBranchIdAndOriginIssueId(1L, 42L);
+            verify(branchIssueRepository).saveAndFlush(existingBi);
+            assertThat(existingBi.getSeverity()).isEqualTo(IssueSeverity.HIGH);
         }
 
         @Test
@@ -143,8 +133,7 @@ class BranchIssueMappingServiceTest {
             branch.setBranchName("main");
             Project project = new Project();
             setId(project, 1L);
-            when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(1L, "main", "a.java"))
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null))
                     .thenReturn(List.of());
 
             service.mapCodeAnalysisIssuesToBranch(
@@ -166,7 +155,7 @@ class BranchIssueMappingServiceTest {
             resolved.setResolved(true);
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(1L, "main", "a.java"))
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null))
                     .thenReturn(List.of(resolved));
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("a.java"), Set.of("a.java"), branch, project);
@@ -198,16 +187,13 @@ class BranchIssueMappingServiceTest {
             resolvedFromPr.setFilePath("src/App.java");
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberAndFilePathNewestFirst(
-                    1L, 42L, "src/App.java"))
+            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 42L))
                     .thenReturn(List.of(unresolvedFromPr, resolvedFromPr));
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"), Set.of("src/App.java"), branch, project, 42L);
 
-            verify(codeAnalysisIssueRepository).findByProjectIdAndPrNumberAndFilePathNewestFirst(
-                    1L, 42L, "src/App.java");
-            verify(codeAnalysisIssueRepository, never()).findByProjectIdAndBranchNameAndFilePath(
-                    anyLong(), anyString(), anyString());
+            verify(codeAnalysisIssueRepository).findByProjectIdAndPrNumber(1L, 42L);
+            verify(codeAnalysisIssueRepository, never()).findDirectPushIssues(anyLong(), anyString(), any());
             ArgumentCaptor<BranchIssue> branchIssueCaptor = ArgumentCaptor.forClass(BranchIssue.class);
             verify(branchIssueRepository).saveAndFlush(branchIssueCaptor.capture());
             assertThat(branchIssueCaptor.getValue().getOriginIssue()).isEqualTo(unresolvedFromPr);
@@ -227,8 +213,7 @@ class BranchIssueMappingServiceTest {
             CodeAnalysisIssue pr3Leak = prIssue(202L, "src/App.java", "Secret leak remains", false, 201L);
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberAndFilePathNewestFirst(
-                    1L, 42L, "src/App.java"))
+            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 42L))
                     .thenReturn(List.of(pr3Leak, pr2RiskyResolved, pr2Leak, pr1Risky));
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"), Set.of("src/App.java"), branch, project, 42L);
@@ -251,15 +236,8 @@ class BranchIssueMappingServiceTest {
             CodeAnalysisIssue prThreeIssue = prIssue(301L, "src/Three.java", "PR three issue", false, null);
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberInAndFilePathNewestFirst(
-                    1L, Set.of(11L, 12L, 13L), "src/One.java"))
-                    .thenReturn(List.of(prOneIssue));
-            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberInAndFilePathNewestFirst(
-                    1L, Set.of(11L, 12L, 13L), "src/Two.java"))
-                    .thenReturn(List.of(prTwoIssue));
-            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberInAndFilePathNewestFirst(
-                    1L, Set.of(11L, 12L, 13L), "src/Three.java"))
-                    .thenReturn(List.of(prThreeIssue));
+            when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberIn(1L, Set.of(11L, 12L, 13L)))
+                    .thenReturn(List.of(prOneIssue, prTwoIssue, prThreeIssue));
             Set<String> files = Set.of("src/One.java", "src/Two.java", "src/Three.java");
             service.mapCodeAnalysisIssuesToBranch(
                     files, files, branch, project, Set.of(11L, 12L, 13L));
@@ -282,10 +260,7 @@ class BranchIssueMappingServiceTest {
                     102L, "src/Second.java", "Unchecked result", lineHash);
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/First.java")).thenReturn(List.of(first));
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/Second.java")).thenReturn(List.of(second));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(first, second));
 
             Set<String> files = Set.of("src/First.java", "src/Second.java");
             service.mapCodeAnalysisIssuesToBranch(files, files, branch, project);
@@ -311,8 +286,7 @@ class BranchIssueMappingServiceTest {
                     102L, "src/App.java", "Transaction is not committed", lineHash);
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/App.java")).thenReturn(List.of(first, second));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(first, second));
 
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"),
@@ -333,8 +307,7 @@ class BranchIssueMappingServiceTest {
             CodeAnalysisIssue second = unanchoredIssue(102L, "src/App.java", "File contract");
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/App.java")).thenReturn(List.of(first, second));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(first, second));
 
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"),
@@ -372,8 +345,7 @@ class BranchIssueMappingServiceTest {
                     "0123456789abcdef0123456789abcdef"
             );
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(resolved));
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/App.java")).thenReturn(List.of(recurrence));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(recurrence));
 
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"),
@@ -404,8 +376,7 @@ class BranchIssueMappingServiceTest {
             CodeAnalysisIssue repeated = anchoredIssue(
                     101L, "src/App.java", "Unchecked result", lineHash);
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(existing));
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/App.java")).thenReturn(List.of(repeated));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(repeated));
 
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"),
@@ -425,8 +396,7 @@ class BranchIssueMappingServiceTest {
             CodeAnalysisIssue second = unanchoredIssue(null, "src/App.java", "Second");
 
             when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of());
-            when(codeAnalysisIssueRepository.findByProjectIdAndBranchNameAndFilePath(
-                    1L, "main", "src/App.java")).thenReturn(List.of(first, second));
+            when(codeAnalysisIssueRepository.findDirectPushIssues(1L, "main", null)).thenReturn(List.of(first, second));
 
             service.mapCodeAnalysisIssuesToBranch(
                     Set.of("src/App.java"),
@@ -437,6 +407,63 @@ class BranchIssueMappingServiceTest {
 
             verify(branchIssueRepository, times(2)).saveAndFlush(any(BranchIssue.class));
         }
+    }
+
+    @Test
+    void missingHashAndShiftDoNotReimportOlderVersionsOrHideSeparateDefects() throws Exception {
+        var old = anchoredIssue(10L, "a.java", "Unchecked result", "hash");
+        var latest = anchoredIssue(12L, "a.java", "Unchecked result", null);
+        old.setReason("The returned failure is ignored and the order will be charged twice.");
+        latest.setReason(old.getReason());
+        latest.setLineNumber(19);
+        var another = anchoredIssue(13L, "a.java", "Separate defect", "hash");
+        var first = new CodeAnalysis(); first.setPrNumber(42L); first.setPrVersion(1); first.addIssue(old);
+        var last = new CodeAnalysis(); last.setPrNumber(42L); last.setPrVersion(4);
+        last.addIssue(latest); last.addIssue(another);
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 42L)).thenReturn(List.of(old, latest, another));
+        var files = Set.of("a.java");
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch(1L), project(1L), 42L);
+        var rows = ArgumentCaptor.forClass(BranchIssue.class);
+        verify(branchIssueRepository, times(2)).saveAndFlush(rows.capture());
+        assertThat(rows.getAllValues()).extracting(BranchIssue::getOriginIssue).containsExactlyInAnyOrder(latest, another);
+    }
+
+    @Test
+    void renamedFindingMatchesTheCurrentBranchLineAcrossPrs() throws Exception {
+        var old = anchoredIssue(10L, "a.java", "Order value", "hash");
+        var latest = anchoredIssue(12L, "a.java", "Missing quantity", null);
+        old.setReason("The total uses the unit price without multiplying by quantity.");
+        latest.setReason(old.getReason());
+        latest.setLineNumber(48);
+        var first = new CodeAnalysis(); first.setPrNumber(42L); setId(first, 1L); first.addIssue(old);
+        var last = new CodeAnalysis(); last.setPrNumber(43L); setId(last, 2L); last.addIssue(latest);
+        var branch = branch(1L);
+        var existing = BranchIssue.fromCodeAnalysisIssue(old, branch);
+        existing.setCurrentLineNumber(48);
+        when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(existing));
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 43L)).thenReturn(List.of(latest));
+        var files = Set.of("a.java");
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 43L);
+        verify(branchIssueRepository).saveAndFlush(existing);
+        assertThat(existing.getOriginIssue()).isSameAs(latest);
+    }
+
+    @Test
+    void branchRefreshKeepsTheRowAndFirstDetectionButUpdatesTheOrigin() throws Exception {
+        var old = anchoredIssue(10L, "a.java", "Unchecked result", "hash");
+        var latest = anchoredIssue(12L, "a.java", "Unchecked result", null);
+        var first = new CodeAnalysis(); first.setPrNumber(42L); setId(first, 1L); first.addIssue(old);
+        var last = new CodeAnalysis(); last.setPrNumber(43L); setId(last, 2L); last.addIssue(latest);
+        var branch = branch(1L);
+        var existing = BranchIssue.fromCodeAnalysisIssue(old, branch);
+        when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(existing));
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 43L)).thenReturn(List.of(latest));
+        var files = Set.of("a.java");
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 43L);
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 43L);
+        verify(branchIssueRepository).saveAndFlush(existing);
+        assertThat(existing.getOriginIssue()).isSameAs(latest);
+        assertThat(existing.getFirstDetectedPrNumber()).isEqualTo(42L);
     }
 
     // ── findPrIssuePaths ────────────────────────────────────────────────

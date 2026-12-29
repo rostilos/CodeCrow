@@ -6,6 +6,7 @@ import org.rostilos.codecrow.analysisengine.service.IssueReconciliationEngine.*;
 import org.rostilos.codecrow.astparser.model.ParsedTree;
 import org.rostilos.codecrow.astparser.api.ScopeResolver;
 import org.rostilos.codecrow.core.util.anchoring.SnippetLocator;
+import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.CodeAnalysisIssueRepository;
@@ -63,32 +64,22 @@ public class PrIssueTrackingService {
      *   <li>{@code trackingConfidence} is set to the match confidence (EXACT, SHIFTED, etc.)</li>
      * </ul>
      * Unmatched new issues are genuinely new (first time in this PR).
-     * Unmatched previous issues are resolved (no longer flagged).
+     * Omission closes a previous issue only when the source proves its anchor disappeared.
      *
      * @param newAnalysis      the newly created analysis (issues already persisted, with fingerprints)
      * @param previousAnalysis the most recent previous analysis for the same PR, or null
      * @param newFileContents  file contents for the new analysis commit (for re-computing hashes)
-     * @param prevFileContents file contents for the previous analysis commit (for re-computing hashes)
      * @return a tracking summary
      */
     public TrackingSummary trackPrIteration(
             CodeAnalysis newAnalysis,
             CodeAnalysis previousAnalysis,
-            Map<String, String> newFileContents,
-            Map<String, String> prevFileContents
+            Map<String, String> newFileContents
     ) {
-        if (previousAnalysis == null) {
-            log.info("No previous analysis for PR — first iteration, skipping tracking for analysis {}",
+        if (previousAnalysis == null || newAnalysis.getStatus() == AnalysisStatus.PARTIAL) {
+            log.info("Skipping tracking for first or partial PR analysis {}",
                     newAnalysis.getId());
             return new TrackingSummary(0, 0, newAnalysis.getIssues().size(), 0);
-        }
-
-        if (newAnalysis.getProject() != null && newAnalysis.getPrNumber() != null) {
-            var decisions = PrIssueHistory.decisions(issueRepository.findByProjectIdAndPrNumber(
-                    newAnalysis.getProject().getId(), newAnalysis.getPrNumber()));
-            for (var issue : newAnalysis.getIssues()) {
-                PrIssueHistory.apply(issue, PrIssueHistory.decisionFor(issue, decisions));
-            }
         }
 
         // BASE findings describe removal impact. HEAD content hashes cannot prove
@@ -102,193 +93,44 @@ public class PrIssueTrackingService {
             return new TrackingSummary(0, 0, 0, 0);
         }
 
-        // Group issues by file for per-file tracking (same approach as BranchAnalysisProcessor)
-        Map<String, List<CodeAnalysisIssue>> newByFile = groupByFile(newIssues);
-        Map<String, List<CodeAnalysisIssue>> prevByFile = groupByFile(prevIssues);
-
-        // Collect all file paths involved
-        Set<String> allFiles = new HashSet<>();
-        allFiles.addAll(newByFile.keySet());
-        allFiles.addAll(prevByFile.keySet());
-
-        int matched = 0;
+        // Ingestion has already matched explicit IDs and exact identities across all iterations.
+        // A weak fingerprint match must never replace that lineage or close a different ancestor.
+        Set<Long> linked = newIssues.stream().map(CodeAnalysisIssue::getTrackedFromIssueId)
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+        var unlinked = newIssues.stream().filter(i -> i.getTrackedFromIssueId() == null).toList();
+        var newByFile = groupByFile(unlinked);
+        var prevByFile = groupByFile(prevIssues.stream().filter(i -> !linked.contains(i.getId())).toList());
+        int matched = newIssues.size() - unlinked.size();
         int newOnly = 0;
-        int resolved = 0;
         int unanchoredResolved = 0;
         int unanchoredPersisting = 0;
         List<CodeAnalysisIssue> unmatchedPreviousIssues = new ArrayList<>();
 
+        Set<String> allFiles = new HashSet<>(newByFile.keySet());
+        allFiles.addAll(prevByFile.keySet());
         for (String filePath : allFiles) {
-            List<CodeAnalysisIssue> fileNewIssues = newByFile.getOrDefault(filePath, List.of());
-            List<CodeAnalysisIssue> filePrevIssues = prevByFile.getOrDefault(filePath, List.of());
-
-            if (fileNewIssues.isEmpty()) {
-                unmatchedPreviousIssues.addAll(filePrevIssues);
-                continue;
-            }
-            if (filePrevIssues.isEmpty()) {
-                // All new issues in this file are genuinely new
-                newOnly += fileNewIssues.size();
-                continue;
-            }
-
-            // ── Separate unanchored previous issues (line <= 1, no lineHash, no codeSnippet) ──
-            // These cannot be reliably tracked by content hashing. Instead, match them
-            // by the original issue ID that the AI preserves in its response.
-            // If the AI omitted the issue entirely → resolved (AI didn't find it).
-            // If the AI re-reported it with isResolved=true → resolved.
-            // If the AI re-reported it with isResolved=false → mark for AI reconciliation.
-            List<CodeAnalysisIssue> anchoredPrevIssues = new ArrayList<>();
-            List<CodeAnalysisIssue> unanchoredPrevIssues = new ArrayList<>();
-            for (CodeAnalysisIssue prev : filePrevIssues) {
-                if (isUnanchored(prev)) {
-                    unanchoredPrevIssues.add(prev);
-                } else {
-                    anchoredPrevIssues.add(prev);
+            var raw = newByFile.getOrDefault(filePath, List.of()).stream()
+                    .map(issue -> recomputeTrackable(issue, newFileContents)).toList();
+            var base = prevByFile.getOrDefault(filePath, List.of()).stream()
+                    .map(TrackableIssue::fromOriginal).toList();
+            var tracking = IssueTracker.track(raw, base);
+            for (var pair : tracking.getMatchedPairs()) {
+                var issue = pair.raw().issue();
+                var previous = pair.base().issue();
+                issue.setTrackedFromIssueId(previous.getId());
+                issue.setTrackingConfidence(pair.confidence());
+                PrIssueHistory.Finding.from(List.of(issue, previous)).applyTo(issue);
+                if (isUnanchored(previous)) {
+                    issue.setTrackingConfidence(TrackingConfidence.UNANCHORED_FP_MATCH);
+                    if (issue.isResolved()) unanchoredResolved++;
+                    else unanchoredPersisting++;
                 }
-            }
-
-            // Handle unanchored previous issues via fingerprint matching.
-            // Unlike IssueTracker (which would make these "immortal" via Pass 3/4),
-            // we match by fingerprint but ALSO respect the new issue's isResolved flag
-            // from the AI's Stage 1 review.
-            if (!unanchoredPrevIssues.isEmpty()) {
-                // Build a lookup: fingerprint → list of new issues with that fingerprint
-                Map<String, List<CodeAnalysisIssue>> newByFingerprint = new LinkedHashMap<>();
-                for (CodeAnalysisIssue newIssue : fileNewIssues) {
-                    String fp = newIssue.getIssueFingerprint();
-                    if (fp != null) {
-                        newByFingerprint.computeIfAbsent(fp, k -> new ArrayList<>()).add(newIssue);
-                    }
-                }
-
-                Set<CodeAnalysisIssue> unanchoredMatchedNewIssues = new HashSet<>();
-                for (CodeAnalysisIssue prevIssue : unanchoredPrevIssues) {
-                    String prevFp = prevIssue.getIssueFingerprint();
-                    List<CodeAnalysisIssue> candidates = prevFp != null
-                            ? newByFingerprint.getOrDefault(prevFp, List.of())
-                            : List.of();
-
-                    // Pick the first unmatched candidate (unanchored issues at line 1 are
-                    // identical in terms of fingerprint, so order doesn't matter)
-                    CodeAnalysisIssue matchedNew = null;
-                    for (CodeAnalysisIssue c : candidates) {
-                        if (!unanchoredMatchedNewIssues.contains(c)) {
-                            matchedNew = c;
-                            break;
-                        }
-                    }
-
-                    if (matchedNew != null) {
-                        // AI re-reported this issue — link them
-                        matchedNew.setTrackedFromIssueId(prevIssue.getId());
-                        matchedNew.setTrackingConfidence(TrackingConfidence.UNANCHORED_FP_MATCH);
-                        unanchoredMatchedNewIssues.add(matchedNew);
-
-                        if (matchedNew.isResolved()) {
-                            // AI marked it resolved in Stage 1 → trust it
-                            unanchoredResolved++;
-                            log.info("Unanchored issue {} resolved by AI (new issue {}, file={})",
-                                    prevIssue.getId(), matchedNew.getId(), filePath);
-                        } else if (prevIssue.isResolved() && !Boolean.FALSE.equals(matchedNew.getManualStatusResolved())) {
-                            // Previous was resolved (user dismissed) → carry forward
-                            matchedNew.setResolved(true);
-                            matchedNew.setResolvedDescription(prevIssue.getResolvedDescription());
-                            matchedNew.setResolvedByPr(prevIssue.getResolvedByPr());
-                            matchedNew.setResolvedCommitHash(prevIssue.getResolvedCommitHash());
-                            matchedNew.setResolvedAnalysisId(prevIssue.getResolvedAnalysisId());
-                            matchedNew.setResolvedAt(prevIssue.getResolvedAt());
-                            matchedNew.setResolvedBy(prevIssue.getResolvedBy());
-                            unanchoredResolved++;
-                        } else {
-                            // AI says still present — persists (but can be overridden by
-                            // dedicated AI reconciliation if caller implements it)
-                            unanchoredPersisting++;
-                        }
-                        issueRepository.save(matchedNew);
-                        matched++;
-                    } else {
-                        unmatchedPreviousIssues.add(prevIssue);
-                        log.info("Unanchored issue {} omitted by AI in new review; deferring resolution until anchor check (file={})",
-                                prevIssue.getId(), filePath);
-                    }
-                }
-
-                // Remove unanchored-matched new issues from the pool before IssueTracker
-                // so they don't get double-counted or double-matched
-                fileNewIssues = fileNewIssues.stream()
-                        .filter(ni -> !unanchoredMatchedNewIssues.contains(ni))
-                        .collect(Collectors.toList());
-            }
-
-            // ── Run IssueTracker on anchored issues only ──
-            if (anchoredPrevIssues.isEmpty() && fileNewIssues.isEmpty()) {
-                continue;
-            }
-            if (anchoredPrevIssues.isEmpty()) {
-                newOnly += fileNewIssues.size();
-                continue;
-            }
-            if (fileNewIssues.isEmpty()) {
-                unmatchedPreviousIssues.addAll(anchoredPrevIssues);
-                continue;
-            }
-
-            // Wrap issues as Trackables
-            // RAW = new issues (recomputed against new file content)
-            List<TrackableIssue> rawTrackables = fileNewIssues.stream()
-                    .map(issue -> recomputeTrackable(issue, newFileContents))
-                    .collect(Collectors.toList());
-
-            // BASE = previous issues (with original detection-time hashes)
-            List<TrackableIssue> baseTrackables = anchoredPrevIssues.stream()
-                    .map(TrackableIssue::fromOriginal)
-                    .collect(Collectors.toList());
-
-            // Run 4-pass tracking
-            Tracking<TrackableIssue, TrackableIssue> tracking =
-                    IssueTracker.track(rawTrackables, baseTrackables);
-
-            // Process matched pairs — record lineage + carry forward resolution status
-            for (Tracking.MatchedPair<TrackableIssue, TrackableIssue> pair : tracking.getMatchedPairs()) {
-                CodeAnalysisIssue newIssue = pair.raw().issue();
-                CodeAnalysisIssue prevIssue = pair.base().issue();
-
-                newIssue.setTrackedFromIssueId(prevIssue.getId());
-                newIssue.setTrackingConfidence(pair.confidence());
-
-                // Check resolved status from BOTH directions:
-                // 1. Previous issue was resolved (user dismissed, or previous reconciliation)
-                // 2. New issue was marked resolved by the AI in Stage 1 review
-                //    (createIssueFromData sets isResolved=true when AI says isResolved: true)
-                if (prevIssue.isResolved() && !Boolean.FALSE.equals(newIssue.getManualStatusResolved())) {
-                    // Carry forward previous resolution
-                    newIssue.setResolved(true);
-                    newIssue.setResolvedDescription(prevIssue.getResolvedDescription());
-                    newIssue.setResolvedByPr(prevIssue.getResolvedByPr());
-                    newIssue.setResolvedCommitHash(prevIssue.getResolvedCommitHash());
-                    newIssue.setResolvedAnalysisId(prevIssue.getResolvedAnalysisId());
-                    newIssue.setResolvedAt(prevIssue.getResolvedAt());
-                    newIssue.setResolvedBy(prevIssue.getResolvedBy());
-                    log.info("Carried forward resolved status from issue {} to new issue {} (confidence={})",
-                            prevIssue.getId(), newIssue.getId(), pair.confidence().name());
-                } else if (newIssue.isResolved()) {
-                    // AI in Stage 1 marked this re-emitted issue as resolved — trust it
-                    log.info("AI marked matched issue as resolved: prev={} → new={} (confidence={})",
-                            prevIssue.getId(), newIssue.getId(), pair.confidence().name());
-                }
-
-                issueRepository.save(newIssue);
+                issueRepository.save(issue);
                 matched++;
             }
-
-            // Unmatched new = genuinely new issues (no lineage to set)
             newOnly += tracking.getUnmatchedRaws().size();
-
-            // Unmatched previous issues are resolved only after anchor verification below.
-            unmatchedPreviousIssues.addAll(tracking.getUnmatchedBases().stream()
-                    .map(TrackableIssue::issue)
-                    .toList());
+            tracking.getUnmatchedBases().stream().map(TrackableIssue::issue)
+                    .forEach(unmatchedPreviousIssues::add);
         }
 
         // ── Post-tracking: snippet verification for matched new issues ──
@@ -335,9 +177,9 @@ public class PrIssueTrackingService {
 
         ResolutionCheckResult resolutionCheck = resolveUnmatchedPreviousIssues(
                 unmatchedPreviousIssues, newAnalysis, newFileContents);
-        resolved += resolutionCheck.resolvedCount();
+        int resolved = resolutionCheck.resolvedCount();
         codeAnalysisService.saveAnalysis(newAnalysis);
-        codeAnalysisService.saveAnalysis(previousAnalysis);
+        if (resolved > 0) codeAnalysisService.saveAnalysis(previousAnalysis);
         int sweepRevived = resolutionCheck.keptUnresolvedCount();
 
         log.info("PR tracking for analysis {}: {} matched, {} new, {} resolved " +

@@ -45,6 +45,9 @@ class BranchArchiveServiceTest {
         when(vcsClientProvider.getClient(connection)).thenReturn(vcsClient);
         byte[] archive = createZip(Map.of("repo/src/App.java", "class App {}"));
         var downloads = new java.util.ArrayList<Path>();
+        var outer = mock(VcsClientProvider.RepositoryScope.class);
+        var nested = mock(VcsClientProvider.RepositoryScope.class);
+        when(vcsClientProvider.openRepositoryScope()).thenReturn(outer, nested);
         when(vcsClient.downloadRepositoryArchiveToFile(eq("ws"), eq("repo"), anyString(), any(Path.class)))
                 .thenAnswer(invocation -> {
                     Path file = invocation.getArgument(3);
@@ -62,9 +65,13 @@ class BranchArchiveServiceTest {
             try (var differentProject = service.openAcquisition(2L)) {
                 service.downloadSnapshot(connection, "ws", "repo", "source-sha", null);
             }
+            verify(nested).close();
+            verify(outer, never()).close();
             assertThat(downloads).hasSize(3);
             assertThat(downloads.get(0)).exists();
         }
+        verify(vcsClientProvider, times(2)).openRepositoryScope();
+        verify(outer).close();
         downloads.forEach(path -> assertThat(path).doesNotExist());
     }
 

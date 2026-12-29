@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import okhttp3.*;
 import org.rostilos.codecrow.vcsclient.VcsClient;
+import org.rostilos.codecrow.core.model.pullrequest.PullRequestState;
 import org.rostilos.codecrow.vcsclient.bitbucket.cloud.actions.CheckFileExistsInBranchAction;
 import org.rostilos.codecrow.vcsclient.bitbucket.cloud.actions.GetCommitAction;
 import org.rostilos.codecrow.vcsclient.bitbucket.cloud.actions.GetCommitDiffAction;
@@ -27,6 +28,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -48,6 +50,29 @@ public class BitbucketCloudClient implements VcsClient {
     private final ObjectMapper objectMapper;
     private final String workspaceSlug; // Optional: default workspace for operations
     private final BitbucketGitArchiveDownloader archiveDownloader;
+    private final GitScope gitScope;
+
+    /** Owned by one analysis and one authorized connection. */
+    public static final class GitScope implements AutoCloseable {
+        private final Map<List<String>, BitbucketGitRepository> repositories = new HashMap<>();
+
+        private boolean closed;
+
+        private BitbucketGitRepository repository(BitbucketGitArchiveDownloader git,
+                                                  String workspace, String repo) throws IOException {
+            if (closed) throw new IOException("Bitbucket analysis has ended");
+            var key = List.of(workspace, repo);
+            if (!repositories.containsKey(key)) repositories.put(key, new BitbucketGitRepository(git, workspace, repo));
+            return repositories.get(key);
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            repositories.values().forEach(BitbucketGitRepository::close);
+            repositories.clear();
+        }
+    }
     
     public BitbucketCloudClient(OkHttpClient httpClient) {
         this(httpClient, null, null);
@@ -58,12 +83,30 @@ public class BitbucketCloudClient implements VcsClient {
     }
 
     public BitbucketCloudClient(OkHttpClient httpClient, String workspaceSlug, String gitAccessToken) {
+        this(httpClient, workspaceSlug, gitAccessToken, null);
+    }
+
+    public BitbucketCloudClient(OkHttpClient httpClient, String workspaceSlug, String gitAccessToken, GitScope gitScope) {
+        this(httpClient, workspaceSlug, gitAccessToken == null || gitAccessToken.isBlank()
+                ? null : new BitbucketGitArchiveDownloader(gitAccessToken), gitScope);
+    }
+
+    BitbucketCloudClient(OkHttpClient httpClient, String workspaceSlug,
+                         BitbucketGitArchiveDownloader downloader, GitScope gitScope) {
         this.httpClient = httpClient;
         this.objectMapper = new ObjectMapper();
         this.workspaceSlug = workspaceSlug;
-        this.archiveDownloader = gitAccessToken == null || gitAccessToken.isBlank()
-                ? null
-                : new BitbucketGitArchiveDownloader(gitAccessToken);
+        this.archiveDownloader = downloader;
+        this.gitScope = downloader == null ? null : gitScope;
+    }
+
+    private BitbucketGitRepository git(String workspace, String repo) throws IOException {
+        return gitScope.repository(archiveDownloader, workspace, repo);
+    }
+
+    private static void fallback(String operation, IOException failure) throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw failure;
+        log.warn("Bitbucket local {} unavailable, using provider API: {}", operation, failure.getMessage());
     }
     
     @Override
@@ -526,7 +569,7 @@ public class BitbucketCloudClient implements VcsClient {
         java.nio.file.Path temporaryArchive = java.nio.file.Files.createTempFile(
                 "codecrow-bitbucket-archive-", ".zip");
         try {
-            archiveDownloader.download(workspaceId, repoIdOrSlug, branchOrCommit, temporaryArchive);
+            downloadRepositoryArchiveToFile(workspaceId, repoIdOrSlug, branchOrCommit, temporaryArchive);
             return java.nio.file.Files.readAllBytes(temporaryArchive);
         } finally {
             java.nio.file.Files.deleteIfExists(temporaryArchive);
@@ -536,6 +579,9 @@ public class BitbucketCloudClient implements VcsClient {
     @Override
     public long downloadRepositoryArchiveToFile(String workspaceId, String repoIdOrSlug, String branchOrCommit, java.nio.file.Path targetFile) throws IOException {
         ensureArchiveTransport();
+        if (gitScope != null && BitbucketGitRepository.isCommit(branchOrCommit)) {
+            return git(workspaceId, repoIdOrSlug).archive(branchOrCommit, targetFile);
+        }
         return archiveDownloader.download(workspaceId, repoIdOrSlug, branchOrCommit, targetFile);
     }
 
@@ -548,6 +594,13 @@ public class BitbucketCloudClient implements VcsClient {
 
     @Override
     public String getMergeBase(String workspaceId, String repoIdOrSlug, String baseCommit, String headCommit) throws IOException {
+        if (gitScope != null && BitbucketGitRepository.isCommit(baseCommit) && BitbucketGitRepository.isCommit(headCommit)) {
+            try {
+                return git(workspaceId, repoIdOrSlug).mergeBase(baseCommit, headCommit);
+            } catch (IOException failure) {
+                fallback("merge base", failure);
+            }
+        }
         String spec = URLEncoder.encode(baseCommit + ".." + headCommit, StandardCharsets.UTF_8);
         String url = API_BASE + "/repositories/" + workspaceId + "/" + repoIdOrSlug + "/merge-base/" + spec;
         Request request = new Request.Builder().url(url).header("Accept", "application/json").get().build();
@@ -561,6 +614,9 @@ public class BitbucketCloudClient implements VcsClient {
 
     @Override
     public String getFileContent(String workspaceId, String repoIdOrSlug, String filePath, String branchOrCommit) throws IOException {
+        if (gitScope != null && BitbucketGitRepository.isCommit(branchOrCommit)) {
+            return git(workspaceId, repoIdOrSlug).file(branchOrCommit, filePath);
+        }
         // Bitbucket Cloud raw file endpoint:
         // GET /repositories/{workspace}/{repo_slug}/src/{commit}/{path}
         String encodedPath = URLEncoder.encode(filePath, StandardCharsets.UTF_8).replace("%2F", "/");
@@ -692,6 +748,13 @@ public class BitbucketCloudClient implements VcsClient {
 
     @Override
     public String getLatestCommitHash(String workspaceId, String repoIdOrSlug, String branchName) throws IOException {
+        if (archiveDownloader != null && branchName != null && !branchName.isBlank() && !branchName.startsWith("-")) {
+            try {
+                return archiveDownloader.branchHead(workspaceId, repoIdOrSlug, branchName);
+            } catch (IOException failure) {
+                fallback("branch tip", failure);
+            }
+        }
         // Get branch info to get the latest commit
         // GET /repositories/{workspace}/{repo_slug}/refs/branches/{name}
         String encodedBranch = URLEncoder.encode(branchName, StandardCharsets.UTF_8);
@@ -726,6 +789,31 @@ public class BitbucketCloudClient implements VcsClient {
      */
     @Override
     public List<VcsCommit> getCommitHistory(String workspaceId, String repoIdOrSlug, String branchOrCommit, int limit) throws IOException {
+        if (gitScope != null && limit == 1 && BitbucketGitRepository.isCommit(branchOrCommit)) {
+            try {
+                return git(workspaceId, repoIdOrSlug).history(branchOrCommit, null, 1);
+            } catch (IOException failure) {
+                fallback("head commit", failure);
+            }
+        }
+        return historyFromApi(workspaceId, repoIdOrSlug, branchOrCommit, null, limit);
+    }
+
+    @Override
+    public List<VcsCommit> getCommitHistoryUntil(String workspace, String repo, String head,
+                                                 String boundary, int limit) throws IOException {
+        if (gitScope != null && BitbucketGitRepository.isCommit(head)) {
+            try {
+                return git(workspace, repo).history(head, boundary, limit);
+            } catch (IOException failure) {
+                fallback("commit history", failure);
+            }
+        }
+        return historyFromApi(workspace, repo, head, boundary, limit);
+    }
+
+    private List<VcsCommit> historyFromApi(String workspaceId, String repoIdOrSlug, String branchOrCommit,
+                                           String boundary, int limit) throws IOException {
         String encodedRef = URLEncoder.encode(branchOrCommit, StandardCharsets.UTF_8);
         int pageLen = Math.min(limit, 100); // Bitbucket max pagelen is 100
         String url = API_BASE + "/repositories/" + workspaceId + "/" + repoIdOrSlug + "/commits/" + encodedRef + "?pagelen=" + pageLen;
@@ -799,6 +887,7 @@ public class BitbucketCloudClient implements VcsClient {
                     }
 
                     commits.add(new VcsCommit(hash, message, authorName, authorEmail, timestamp, parentHashes));
+                    if (hash.equals(boundary)) return commits;
                 }
 
                 // Follow pagination (Bitbucket uses "next" field)
@@ -899,6 +988,35 @@ public class BitbucketCloudClient implements VcsClient {
     }
 
     @Override
+    public Optional<Map<Long, PullRequestState>> getPullRequestStates(
+            String workspace, String repo, List<Long> numbers) throws IOException {
+        Map<Long, PullRequestState> states = new HashMap<>();
+        for (int start = 0; start < numbers.size(); start += DEFAULT_PAGE_SIZE) {
+            var batch = numbers.subList(start, Math.min(start + DEFAULT_PAGE_SIZE, numbers.size()));
+            String ids = batch.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(","));
+            String url = HttpUrl.get(API_BASE + "/repositories/" + workspace + "/" + repo + "/pullrequests")
+                    .newBuilder().addQueryParameter("pagelen", String.valueOf(DEFAULT_PAGE_SIZE))
+                    .addQueryParameter("state", "OPEN").addQueryParameter("state", "MERGED")
+                    .addQueryParameter("state", "DECLINED").addQueryParameter("state", "SUPERSEDED")
+                    .addQueryParameter("q", "id IN (" + ids + ")")
+                    .addQueryParameter("fields", "values.id,values.state,next").build().toString();
+            while (url != null) {
+                try (Response response = httpClient.newCall(new Request.Builder().url(url).build()).execute()) {
+                    if (!response.isSuccessful()) throw createException("list pull request states", response);
+                    JsonNode page = objectMapper.readTree(response.body().string());
+                    for (JsonNode row : page.path("values")) {
+                        long number = row.path("id").asLong();
+                        if (batch.contains(number)) VcsClient.pullRequestState(row.path("state").asText())
+                                .ifPresent(state -> states.put(number, state));
+                    }
+                    url = getTextOrNull(page, "next");
+                }
+            }
+        }
+        return Optional.of(states);
+    }
+
+    @Override
     public VcsPullRequest getPullRequest(
             String workspaceId,
             String repoIdOrSlug,
@@ -908,10 +1026,10 @@ public class BitbucketCloudClient implements VcsClient {
                 new GetPullRequestAction(httpClient).getPullRequest(
                         workspaceId, repoIdOrSlug, String.valueOf(pullRequestNumber));
         String targetHeadCommit = resolveCommitHashIfNeeded(
-                workspaceId, repoIdOrSlug, metadata.getDestinationCommit());
+                workspaceId, repoIdOrSlug, metadata.getDestRef(), metadata.getDestinationCommit());
         String baseCommit = targetHeadCommit;
         String headCommit = resolveCommitHashIfNeeded(
-                workspaceId, repoIdOrSlug, metadata.getSourceCommit());
+                workspaceId, repoIdOrSlug, metadata.getSourceRef(), metadata.getSourceCommit());
         String state = metadata.getState();
         return new VcsPullRequest(
                 pullRequestNumber,
@@ -1035,11 +1153,54 @@ public class BitbucketCloudClient implements VcsClient {
     }
 
     @Override
+    public String getMergedPullRequestDiff(String workspace, String repo, long number,
+                                           String previous, String head) throws IOException {
+        if (gitScope == null || !BitbucketGitRepository.isCommit(head)) {
+            return getPullRequestDiff(workspace, repo, number);
+        }
+        try {
+            var local = git(workspace, repo);
+            var parents = local.parents(head);
+            if (parents.size() == 2 && (previous == null || previous.equals(parents.get(0)))) {
+                return local.diff(parents.get(0), head);
+            }
+        } catch (IOException failure) {
+            fallback("merge commit", failure);
+        }
+        try {
+            return getPullRequestDiff(workspace, repo, number);
+        } catch (org.rostilos.codecrow.vcsclient.VcsRateLimitException limited) {
+            try {
+                var local = git(workspace, repo);
+                log.warn("Merged PR diff rate limited, using the pinned branch transition for PR #{}", number);
+                return BitbucketGitRepository.isCommit(previous) && !previous.equals(head)
+                        ? local.rangeDiff(previous, head) : local.commitDiff(head);
+            } catch (IOException unavailable) {
+                limited.addSuppressed(unavailable);
+                throw limited;
+            }
+        }
+    }
+
+    @Override
+    public String getHistoryCommitDiff(String workspace, String repo, String hash) throws IOException {
+        if (gitScope == null) throw new IOException("Local Bitbucket history unavailable");
+        return git(workspace, repo).historyDiff(hash);
+    }
+
+    @Override
     public String getCommitDiff(
             String workspaceId,
             String repoIdOrSlug,
             String commitHash
     ) throws IOException {
+        if (gitScope != null && BitbucketGitRepository.isCommit(commitHash)) {
+            try {
+                return git(workspaceId, repoIdOrSlug).commitDiff(commitHash);
+            } catch (IOException failure) {
+                fallback("commit diff", failure);
+            }
+        }
         return new GetCommitDiffAction(httpClient).getCommitDiff(
                 workspaceId, repoIdOrSlug, commitHash);
     }
@@ -1051,6 +1212,14 @@ public class BitbucketCloudClient implements VcsClient {
             String baseCommitHash,
             String headCommitHash
     ) throws IOException {
+        if (gitScope != null && BitbucketGitRepository.isCommit(baseCommitHash)
+                && BitbucketGitRepository.isCommit(headCommitHash)) {
+            try {
+                return git(workspaceId, repoIdOrSlug).rangeDiff(baseCommitHash, headCommitHash);
+            } catch (IOException failure) {
+                fallback("commit range", failure);
+            }
+        }
         return new GetCommitRangeDiffAction(httpClient).getCommitRangeDiff(
                 workspaceId, repoIdOrSlug, baseCommitHash, headCommitHash);
     }
@@ -1062,6 +1231,9 @@ public class BitbucketCloudClient implements VcsClient {
             String branchOrCommit,
             String filePath
     ) throws IOException {
+        if (gitScope != null && BitbucketGitRepository.isCommit(branchOrCommit)) {
+            return git(workspaceId, repoIdOrSlug).exists(branchOrCommit, filePath);
+        }
         return new CheckFileExistsInBranchAction(httpClient).fileExists(
                 workspaceId, repoIdOrSlug, branchOrCommit, filePath);
     }
@@ -1106,10 +1278,20 @@ public class BitbucketCloudClient implements VcsClient {
     private String resolveCommitHashIfNeeded(
             String workspaceId,
             String repoIdOrSlug,
+            String branch,
             String commitHash
     ) throws IOException {
         if (commitHash == null || commitHash.isBlank() || commitHash.length() >= 40) {
             return commitHash;
+        }
+        if (archiveDownloader != null && branch != null && !branch.isBlank() && !branch.startsWith("-")
+                && commitHash.matches("(?i)[a-f0-9]{7,39}")) {
+            try {
+                String tip = archiveDownloader.branchHead(workspaceId, repoIdOrSlug, branch);
+                if (tip.regionMatches(true, 0, commitHash, 0, commitHash.length())) return tip;
+            } catch (IOException failure) {
+                fallback("commit resolution", failure);
+            }
         }
         return new GetCommitAction(httpClient).resolveCommitHash(
                 workspaceId, repoIdOrSlug, commitHash);

@@ -304,6 +304,16 @@ class IssueDeduplicationServiceTest {
     class ExactNarrativeDedup {
 
         @Test
+        void sameDetailedExplanationAndLineCanSurviveATitleChange() {
+            var first = createIssue("src/Policy.java", 10, IssueCategory.SECURITY, IssueSeverity.MEDIUM, "Missing check");
+            var second = createIssue("src/Policy.java", 10, IssueCategory.SECURITY, IssueSeverity.HIGH, "Unsafe update");
+            first.setReason("The update executes without checking workspace ownership.");
+            second.setReason(first.getReason());
+            assertThat(service.deduplicateAtIngestion(List.of(first, second))).singleElement()
+                    .extracting(CodeAnalysisIssue::getSeverity).isEqualTo(IssueSeverity.HIGH);
+        }
+
+        @Test
         @DisplayName("should collapse recreated history despite anchor and category drift")
         void shouldCollapseRecreatedHistoryWithCurrentAnchor() {
             CodeAnalysisIssue staleHistory = createIssue(

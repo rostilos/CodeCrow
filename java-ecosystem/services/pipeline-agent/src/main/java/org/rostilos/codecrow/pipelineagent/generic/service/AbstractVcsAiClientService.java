@@ -101,6 +101,13 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
                 project, (PrProcessRequest) request, previousAnalysis, allPrAnalyses);
     }
 
+    protected PullRequestData readPullRequest(VcsClient client, RepositoryInfo repository,
+                                              PrProcessRequest request) throws IOException {
+        var metadata = client.getPullRequest(repository.workspace(), repository.repoSlug(), request.getPullRequestId());
+        return pullRequestData(metadata.title(), metadata.description(), metadata.sourceBranch(), metadata.targetBranch(),
+                metadata.targetHeadCommit(), metadata.baseCommit(), metadata.headCommit());
+    }
+
     private List<AiAnalysisRequest> buildPullRequestAnalysis(
             Project project,
             PrProcessRequest request,
@@ -111,7 +118,7 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
         String previousCommit = previousAnalysis.map(CodeAnalysis::getCommitHash).orElse(null);
         String currentCommit = request.getCommitHash();
         PullRequestData pullRequest = pullRequestData(
-                null, null, request.sourceBranchName, request.targetBranchName,
+                request.prTitle, request.prDescription, request.sourceBranchName, request.targetBranchName,
                 null, null, currentCommit);
         PreparedDiff preparedDiff = PreparedDiff.empty(previousCommit, currentCommit);
 
@@ -121,17 +128,10 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
         try {
             VcsClient client = vcsClientProvider.getClient(repository.connection());
             try {
-                var metadata = client.getPullRequest(
-                        repository.workspace(), repository.repoSlug(), request.getPullRequestId());
-                pullRequest = pullRequestData(
-                        metadata.title(),
-                        metadata.description(),
-                        metadata.sourceBranch(),
-                        metadata.targetBranch(),
-                        metadata.targetHeadCommit(),
-                        metadata.baseCommit(),
-                        metadata.headCommit());
+                pullRequest = readPullRequest(client, repository, request);
             } catch (IOException metadataError) {
+                org.rostilos.codecrow.vcsclient.VcsRateLimitException.rethrowIfRateLimited(metadataError);
+                if (Thread.currentThread().isInterrupted()) throw metadataError;
                 log.warn("PR metadata enrichment failed for project={}, PR={}; "
                                 + "continuing with webhook identity: {}",
                         project.getId(), request.getPullRequestId(), metadataError.getMessage());
@@ -156,6 +156,7 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
                             pullRequest.baseCommit(), pullRequest.headCommit());
                 } catch (IOException rangeError) {
                     org.rostilos.codecrow.vcsclient.VcsRateLimitException.rethrowIfRateLimited(rangeError);
+                    if (Thread.currentThread().isInterrupted()) throw rangeError;
                     log.warn("Commit-range PR diff failed for project={}, PR={}; "
                                     + "using provider-native PR diff: {}",
                             project.getId(), request.getPullRequestId(), rangeError.getMessage());

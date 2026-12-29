@@ -1,28 +1,108 @@
 package org.rostilos.codecrow.core.util.tracking;
 
+import org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus;
+import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysis;
 import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
+
 import java.time.OffsetDateTime;
 import java.util.*;
 
-/** Explicit user decisions remain authoritative across PR iterations and line shifts. */
+/** One effective finding per lineage, with the latest location and the authoritative decision. */
 public final class PrIssueHistory {
     private PrIssueHistory() {}
 
-    public static String identity(CodeAnalysisIssue issue) {
+    private static final Comparator<CodeAnalysisIssue> NEWEST = Comparator
+            .comparing((CodeAnalysisIssue i) -> i.getAnalysis() == null ? null : i.getAnalysis().getPrVersion(),
+                    Comparator.nullsFirst(Integer::compareTo))
+            .thenComparing(CodeAnalysisIssue::getId, Comparator.nullsFirst(Long::compareTo))
+            .reversed();
+
+    public record Finding(CodeAnalysisIssue latest, CodeAnalysisIssue resolution,
+                          CodeAnalysisIssue decision, List<CodeAnalysisIssue> versions) {
+        public boolean resolved() { return resolution != null; }
+
+        public static Finding from(List<CodeAnalysisIssue> issues) {
+            var versions = issues.stream().sorted(NEWEST).toList();
+            var decision = versions.stream().filter(i -> manualStatus(i) != null)
+                    .max(Comparator.comparing(PrIssueHistory::decisionTime)).orElse(null);
+            // A reopen cancels older closures, but a later verified fix can close the issue again.
+            var resolution = decision != null && Boolean.TRUE.equals(manualStatus(decision)) ? decision
+                    : versions.stream().filter(CodeAnalysisIssue::isResolved)
+                    .filter(i -> decision == null || i.getResolvedAt() != null
+                            && i.getResolvedAt().isAfter(decisionTime(decision)))
+                    .findFirst().orElse(null);
+            return new Finding(versions.get(0), resolution, decision, versions);
+        }
+
+        public void applyTo(CodeAnalysisIssue issue) {
+            if (decision != null) {
+                issue.setManualStatusResolved(manualStatus(decision));
+                issue.setManualStatusUpdatedAt(decisionTime(decision));
+            }
+            issue.setResolved(resolved());
+            issue.setResolvedDescription(resolved() ? resolution.getResolvedDescription() : null);
+            issue.setResolvedBy(resolved() ? resolution.getResolvedBy() : null);
+            issue.setResolvedAt(resolved() ? resolution.getResolvedAt() : null);
+            issue.setResolvedByPr(resolved() ? resolution.getResolvedByPr() : null);
+            issue.setResolvedCommitHash(resolved() ? resolution.getResolvedCommitHash() : null);
+            issue.setResolvedAnalysisId(resolved() ? resolution.getResolvedAnalysisId() : null);
+        }
+    }
+
+    public static List<Finding> summarize(Collection<CodeAnalysisIssue> history) {
+        var accepted = history.stream()
+                .filter(i -> i.getAnalysis() == null || i.getAnalysis().getStatus() != AnalysisStatus.PARTIAL)
+                .toList();
+        return AnchoredIssueIdentity.groupByIdentity(accepted, PrIssueHistory::keys)
+                .stream().map(Finding::from).toList();
+    }
+
+    /** Apply history to the new review only. Earlier reports remain addressable by their original IDs. */
+    public static void reconcile(CodeAnalysis current, Collection<CodeAnalysisIssue> history) {
+        if (current.getStatus() == AnalysisStatus.PARTIAL) return;
+        // Hibernate can flush the current rows before the history lookup.
+        var rows = new LinkedHashSet<>(history);
+        rows.addAll(current.getIssues());
+        for (var finding : summarize(rows)) {
+            var previous = finding.versions().stream().filter(i -> i.getAnalysis() != current).findFirst().orElse(null);
+            for (var issue : finding.versions()) {
+                if (issue.getAnalysis() != current) continue;
+                if (previous != null) {
+                    if (issue.getTrackedFromIssueId() == null) issue.setTrackedFromIssueId(previous.getId());
+                    if (Objects.equals(issue.getTrackedFromIssueId(), previous.getId())) {
+                        IssueTracker.track(List.of(issue), List.of(previous)).getMatchedPairs()
+                                .forEach(pair -> issue.setTrackingConfidence(pair.confidence()));
+                    }
+                }
+                finding.applyTo(issue);
+            }
+        }
+    }
+
+    private static List<String> keys(CodeAnalysisIssue issue) {
+        CodeAnalysis analysis = issue.getAnalysis();
+        Long project = analysis == null || analysis.getProject() == null ? null : analysis.getProject().getId();
+        Long pr = analysis == null ? null : analysis.getPrNumber();
+        String prefix = project + ":" + pr + ":" + issue.getAnchorSide() + ":";
+        List<String> keys = new ArrayList<>();
+        String path = AnchoredIssueIdentity.normalizeRepositoryPath(issue.getFilePath());
+        if (path == null) return keys;
+        if (issue.getId() != null) keys.add(prefix + "id:" + issue.getId());
+        if (issue.getTrackedFromIssueId() != null) keys.add(prefix + "id:" + issue.getTrackedFromIssueId());
         String fingerprint = issue.getContentFingerprint() != null
                 ? issue.getContentFingerprint() : issue.getIssueFingerprint();
         String anchor = AnchoredIssueIdentity.forFingerprint(issue, fingerprint);
-        String path = AnchoredIssueIdentity.normalizeRepositoryPath(issue.getFilePath());
-        if (path == null) return null;
-        String prefix = path + "\0" + issue.getAnchorSide() + "\0";
-        if (anchor != null) return prefix + anchor;
-        String title = normalize(issue.getTitle()), reason = normalize(issue.getReason());
-        // Match complete narratives, never a short generic title without source evidence.
-        return !title.isBlank() && reason.length() >= 40 ? prefix + title + "\0" + reason : null;
-    }
-
-    private static String normalize(String value) {
-        return value == null ? "" : value.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+        if (anchor != null) keys.add(prefix + "anchor:" + path + "\0" + anchor);
+        var narratives = AnchoredIssueIdentity.narratives(issue);
+        for (String key : narratives) keys.add(prefix + "text:" + key);
+        if (anchor == null && narratives.isEmpty() && (issue.getTitle() == null || issue.getTitle().isBlank())
+                && issue.getReason() != null && !issue.getReason().isBlank()) {
+            // Legacy untitled reviews used a three-line bucket and the full reason.
+            int line = issue.getLineNumber() == null ? 0 : issue.getLineNumber();
+            keys.add(prefix + "legacy:" + path + "\0" + line / 3 + ":" + issue.getSeverity()
+                    + ":" + issue.getReason().strip().toLowerCase(Locale.ROOT));
+        }
+        return keys;
     }
 
     public static Boolean manualStatus(CodeAnalysisIssue issue) {
@@ -30,67 +110,9 @@ public final class PrIssueHistory {
         return issue.isResolved() && "manual".equals(issue.getResolvedBy()) ? Boolean.TRUE : null;
     }
 
-    public static OffsetDateTime decisionTime(CodeAnalysisIssue issue) {
+    private static OffsetDateTime decisionTime(CodeAnalysisIssue issue) {
         if (issue.getManualStatusUpdatedAt() != null) return issue.getManualStatusUpdatedAt();
         if (issue.getResolvedAt() != null) return issue.getResolvedAt();
         return issue.getCreatedAt() != null ? issue.getCreatedAt() : OffsetDateTime.MIN;
-    }
-
-    public static Map<String, CodeAnalysisIssue> decisions(Collection<CodeAnalysisIssue> history) {
-        Map<String, CodeAnalysisIssue> result = new HashMap<>();
-        for (CodeAnalysisIssue issue : history) {
-            if (manualStatus(issue) == null) continue;
-            for (String key : keys(issue)) result.merge(key, issue, PrIssueHistory::latest);
-        }
-        return result;
-    }
-
-    private static CodeAnalysisIssue latest(CodeAnalysisIssue first, CodeAnalysisIssue second) {
-        return decisionTime(second).isAfter(decisionTime(first)) ? second : first;
-    }
-
-    private static List<String> keys(CodeAnalysisIssue issue) {
-        List<String> keys = new ArrayList<>();
-        String identity = identity(issue);
-        if (identity != null) keys.add(identity);
-        if (issue.getId() != null) keys.add("id:" + issue.getId());
-        if (issue.getTrackedFromIssueId() != null) keys.add("id:" + issue.getTrackedFromIssueId());
-        return keys;
-    }
-
-    public static CodeAnalysisIssue decisionFor(CodeAnalysisIssue issue, Map<String, CodeAnalysisIssue> decisions) {
-        CodeAnalysisIssue selected = null;
-        for (String key : keys(issue)) {
-            CodeAnalysisIssue candidate = decisions.get(key);
-            if (candidate != null) selected = selected == null ? candidate : latest(selected, candidate);
-        }
-        return selected;
-    }
-
-    public static boolean effectiveResolved(CodeAnalysisIssue issue, CodeAnalysisIssue decision) {
-        if (decision == null) return issue.isResolved();
-        if (Boolean.TRUE.equals(manualStatus(decision))) return true;
-        // Reopening removes earlier dismissals; a later source-backed resolution can still close it.
-        return issue.isResolved() && issue.getResolvedAt() != null
-                && issue.getResolvedAt().isAfter(decisionTime(decision));
-    }
-
-    public static void apply(CodeAnalysisIssue issue, CodeAnalysisIssue decision) {
-        if (decision == null) return;
-        boolean resolved = effectiveResolved(issue, decision);
-        issue.setManualStatusResolved(manualStatus(decision));
-        issue.setManualStatusUpdatedAt(decisionTime(decision));
-        issue.setResolved(resolved);
-        if (Boolean.TRUE.equals(manualStatus(decision))) {
-            issue.setResolvedDescription(decision.getResolvedDescription());
-            issue.setResolvedBy(decision.getResolvedBy());
-            issue.setResolvedAt(decision.getResolvedAt());
-            issue.setResolvedByPr(decision.getResolvedByPr());
-            issue.setResolvedCommitHash(decision.getResolvedCommitHash());
-            issue.setResolvedAnalysisId(decision.getResolvedAnalysisId());
-        } else if (!resolved) {
-            issue.setResolvedDescription(null); issue.setResolvedBy(null); issue.setResolvedAt(null);
-            issue.setResolvedByPr(null); issue.setResolvedCommitHash(null); issue.setResolvedAnalysisId(null);
-        }
     }
 }

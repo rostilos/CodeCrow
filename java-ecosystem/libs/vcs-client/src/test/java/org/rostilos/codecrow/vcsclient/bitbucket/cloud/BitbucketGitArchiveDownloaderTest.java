@@ -107,7 +107,7 @@ class BitbucketGitArchiveDownloaderTest {
         }
 
         @Override
-        public void run(
+        public String run(
                 Path workingDirectory,
                 Map<String, String> environment,
                 List<String> arguments
@@ -131,6 +131,7 @@ class BitbucketGitArchiveDownloaderTest {
                         "{\"name\":\"fixture\"}",
                         StandardCharsets.UTF_8);
             }
+            return "";
         }
     }
 }

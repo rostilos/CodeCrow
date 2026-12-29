@@ -38,6 +38,10 @@ public record AiRequestPreviousIssueDTO(
     }
 
     public static AiRequestPreviousIssueDTO fromEntity(CodeAnalysisIssue issue) {
+        return fromEntity(issue, issue.isResolved() ? issue : null);
+    }
+
+    static AiRequestPreviousIssueDTO fromEntity(CodeAnalysisIssue issue, CodeAnalysisIssue resolution) {
         String categoryStr = issue.getIssueCategory() != null 
             ? issue.getIssueCategory().name() 
             : IssueCategory.CODE_QUALITY.name();
@@ -59,12 +63,12 @@ public record AiRequestPreviousIssueDTO(
                 issue.getLineNumber(),
                 issue.getAnalysis() == null ? null : issue.getAnalysis().getBranchName(),
                 issue.getAnalysis() == null || issue.getAnalysis().getPrNumber() == null ? null : String.valueOf(issue.getAnalysis().getPrNumber()),
-                issue.isResolved() ? "resolved" : "open",
+                resolution == null ? "open" : "resolved",
                 categoryStr,
                 prVersion,
-                issue.getResolvedDescription(),
-                issue.getResolvedCommitHash(),
-                issue.getResolvedAnalysisId(),
+                resolution == null ? null : resolution.getResolvedDescription(),
+                resolution == null ? null : resolution.getResolvedCommitHash(),
+                resolution == null ? null : resolution.getResolvedAnalysisId(),
                 issue.getAnchorSide() == org.rostilos.codecrow.core.model.codeanalysis.IssueAnchorSide.BASE ? "BASE" : "HEAD",
                 issue.getCodeSnippet()
         );

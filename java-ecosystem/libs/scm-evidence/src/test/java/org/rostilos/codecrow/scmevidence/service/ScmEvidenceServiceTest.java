@@ -44,7 +44,7 @@ class ScmEvidenceServiceTest {
                 OffsetDateTime.now(), List.of("parent"));
         when(evidenceRepository.findByProjectIdAndCommitHash(42L, "commit-1"))
                 .thenReturn(Optional.empty());
-        when(vcsClient.getCommitDiff("workspace", "repo", "commit-1"))
+        when(vcsClient.getHistoryCommitDiff("workspace", "repo", "commit-1"))
                 .thenReturn("""
                         diff --git a/src/A.java b/src/A.java
                         --- a/src/A.java

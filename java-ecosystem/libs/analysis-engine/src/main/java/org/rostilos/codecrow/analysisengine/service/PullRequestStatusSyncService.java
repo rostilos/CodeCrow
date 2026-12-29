@@ -77,6 +77,15 @@ public class PullRequestStatusSyncService {
         EventNotificationEmitter.emitStatus(consumer, "sync_pr_status",
                 "Syncing " + openPullRequests.size() + " open PR states from VCS");
 
+        Optional<Map<Long, PullRequestState>> batch;
+        try {
+            batch = client.getPullRequestStates(vcsInfo.workspace(), vcsInfo.repoSlug(), openPullRequests.stream()
+                    .map(PullRequest::getPrNumber).filter(PullRequestStatusSyncService::isValidPrNumber).distinct().toList());
+        } catch (Exception unavailable) {
+            log.warn("Batch PR status sync unavailable for project {}: {}", project.getId(), unavailable.getMessage());
+            batch = Optional.of(Map.of());
+        }
+
         for (PullRequest pullRequest : openPullRequests) {
             if (!isValidPrNumber(pullRequest.getPrNumber())) {
                 failed++;
@@ -85,10 +94,9 @@ public class PullRequestStatusSyncService {
 
             checked++;
             try {
-                Optional<PullRequestState> remoteState = client.getPullRequestState(
-                        vcsInfo.workspace(),
-                        vcsInfo.repoSlug(),
-                        pullRequest.getPrNumber());
+                Optional<PullRequestState> remoteState = batch.isPresent()
+                        ? Optional.ofNullable(batch.get().get(pullRequest.getPrNumber()))
+                        : client.getPullRequestState(vcsInfo.workspace(), vcsInfo.repoSlug(), pullRequest.getPrNumber());
 
                 if (remoteState.isEmpty()) {
                     failed++;

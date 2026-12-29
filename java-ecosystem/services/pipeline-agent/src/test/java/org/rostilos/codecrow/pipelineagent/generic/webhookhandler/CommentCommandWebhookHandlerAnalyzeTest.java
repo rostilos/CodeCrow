@@ -1,10 +1,13 @@
 package org.rostilos.codecrow.pipelineagent.generic.webhookhandler;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.rostilos.codecrow.analysisengine.dto.request.processor.PrProcessRequest;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.rostilos.codecrow.analysisengine.processor.analysis.PullRequestAnalysisProcessor;
 import org.rostilos.codecrow.analysisengine.service.PromptSanitizationService;
@@ -14,6 +17,8 @@ import org.rostilos.codecrow.core.model.project.Project;
 import org.rostilos.codecrow.core.model.project.config.CommentCommandsConfig;
 import org.rostilos.codecrow.core.model.project.config.ProjectConfig;
 import org.rostilos.codecrow.core.model.vcs.EVcsProvider;
+import org.rostilos.codecrow.core.model.vcs.VcsConnection;
+import org.rostilos.codecrow.core.model.vcs.VcsRepoBinding;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.PrSummarizeCacheRepository;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
 import org.rostilos.codecrow.pipelineagent.generic.dto.webhook.WebhookPayload;
@@ -21,7 +26,9 @@ import org.rostilos.codecrow.pipelineagent.generic.service.CommandAuthorizationS
 import org.rostilos.codecrow.pipelineagent.generic.service.CommentCommandRateLimitService;
 import org.rostilos.codecrow.pipelineagent.generic.webhookhandler.CommentCommandWebhookHandler.CommentCommandProcessor;
 import org.rostilos.codecrow.pipelineagent.generic.webhookhandler.WebhookHandler.WebhookResult;
+import org.rostilos.codecrow.vcsclient.VcsClient;
 import org.rostilos.codecrow.vcsclient.VcsClientProvider;
+import org.rostilos.codecrow.vcsclient.model.VcsPullRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.ArrayList;
@@ -125,6 +132,37 @@ class CommentCommandWebhookHandlerAnalyzeTest {
         verify(codeAnalysisService, never()).getCodeAnalysisCache(anyLong(), anyString(), anyLong());
         verify(pullRequestAnalysisProcessor).process(any(), any(), eq(project));
         assertThat(events).anySatisfy(event -> assertThat(event).containsEntry("state", "checking_cache"));
+    }
+
+    @Test
+    void partialBitbucketCommentPassesBothPinsFromOneMetadataReadToReview() throws Exception {
+        var binding = mock(VcsRepoBinding.class);
+        var connection = mock(VcsConnection.class);
+        var vcs = mock(VcsClient.class);
+        project.setVcsRepoBinding(binding);
+        when(binding.getVcsConnection()).thenReturn(connection);
+        when(binding.getRepoWorkspace()).thenReturn("ws");
+        when(binding.getRepoSlug()).thenReturn("repo");
+        when(connection.getProviderType()).thenReturn(EVcsProvider.BITBUCKET_CLOUD);
+        when(vcsClientProvider.getClient(connection)).thenReturn(vcs);
+        String head = "a".repeat(40);
+        String target = "b".repeat(40);
+        when(vcs.getPullRequest("ws", "repo", 42)).thenReturn(new VcsPullRequest(
+                42, "Fix", "Details", "feature", "main", target, head, "open", false, null));
+        when(pullRequestAnalysisProcessor.process(any(), any(), eq(project))).thenReturn(Map.of("cached", true));
+        var raw = new ObjectMapper().readTree("{\"pullrequest\":{\"id\":42}}");
+        var payload = new WebhookPayload(EVcsProvider.BITBUCKET_CLOUD, "pullrequest:comment_created",
+                "repo-123", "repo", "ws", "42", "feature", null, head, raw,
+                analyzePayload().commentData(), "user-1", "johndoe");
+
+        assertThat(handler.handle(payload, project, events::add).success()).isTrue();
+        verify(vcs).getPullRequest("ws", "repo", 42);
+        var request = ArgumentCaptor.forClass(PrProcessRequest.class);
+        verify(pullRequestAnalysisProcessor).process(request.capture(), any(), eq(project));
+        assertThat(request.getValue().commitHash).isEqualTo(head);
+        assertThat(request.getValue().targetCommitHash).isEqualTo(target);
+        assertThat(request.getValue().targetBranchName).isEqualTo("main");
+        assertThat(raw.at("/pullrequest/destination").isMissingNode()).isTrue();
     }
 
     private WebhookPayload analyzePayload() {

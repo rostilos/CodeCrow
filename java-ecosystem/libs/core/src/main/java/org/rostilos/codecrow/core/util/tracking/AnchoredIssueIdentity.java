@@ -1,8 +1,12 @@
 package org.rostilos.codecrow.core.util.tracking;
 
+import org.rostilos.codecrow.core.model.codeanalysis.CodeAnalysisIssue;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.*;
+import java.util.function.Function;
 
 /**
  * Builds exact, deterministic identities for findings backed by source evidence.
@@ -82,6 +86,74 @@ public final class AnchoredIssueIdentity {
             return null;
         }
         return sha256Hex(path + "\0" + anchored);
+    }
+
+    /** A detailed explanation can survive either a move or a title change. */
+    public static List<String> narratives(ReconcilableIssue issue) {
+        String path = normalizeRepositoryPath(issue.getFilePath());
+        String reason = normalizeNarrative(rootReason(issue.getReason()));
+        if (path == null || reason.isBlank() || reason.equals("no reason provided")) return List.of();
+        String title = normalizeNarrative(issue.getTitle());
+        String prefix = path + "\0" + issue.getAnchorSide() + "\0" + reason + "\0";
+        Integer line = issue.getLine();
+        Integer original = issue.getLineNumber();
+        if (line == null || line == 0) line = original;
+        if (reason.length() < 40) {
+            if (title.isEmpty() || line == null || line <= 1) return List.of();
+            return List.of(prefix + "short:" + line + ":" + title);
+        }
+        List<String> keys = new ArrayList<>(3);
+        keys.add(prefix + "title:" + title);
+        if (line != null && line > 1) keys.add(prefix + "line:" + line);
+        if (original != null && original > 1 && !original.equals(line)) keys.add(prefix + "line:" + original);
+        return keys;
+    }
+
+    // An intermediate iteration can link two otherwise disjoint sets of aliases.
+    private static final class Group {
+        final List<CodeAnalysisIssue> versions = new ArrayList<>();
+        final Set<String> keys = new HashSet<>();
+    }
+
+    public static List<List<CodeAnalysisIssue>> groupByIdentity(
+            Collection<CodeAnalysisIssue> issues, Function<CodeAnalysisIssue, List<String>> identities) {
+        Map<String, Group> index = new HashMap<>();
+        Set<Group> groups = new LinkedHashSet<>();
+        for (var issue : issues) {
+            var keys = identities.apply(issue);
+            var matches = keys.stream().map(index::get).filter(Objects::nonNull).distinct().toList();
+            var group = matches.isEmpty() ? new Group() : matches.get(0);
+            group.versions.add(issue);
+            for (var other : matches) {
+                if (other == group) continue;
+                groups.remove(other);
+                group.versions.addAll(other.versions);
+                group.keys.addAll(other.keys);
+                for (String alias : other.keys) index.put(alias, group);
+            }
+            groups.add(group);
+            group.keys.addAll(keys);
+            for (String key : keys) index.put(key, group);
+        }
+        return groups.stream().map(g -> g.versions).toList();
+    }
+
+    private static String normalizeNarrative(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+    }
+
+    public static String rootReason(String reason) {
+        if (reason == null || reason.isBlank()) {
+            return "";
+        }
+        return Arrays.stream(reason.split("\\R"))
+                .filter(line -> !line.strip().toLowerCase(Locale.ROOT).startsWith("also affects:"))
+                .reduce((left, right) -> left + "\n" + right)
+                .orElse("")
+                .strip();
     }
 
     static String normalizeRepositoryPath(String value) {

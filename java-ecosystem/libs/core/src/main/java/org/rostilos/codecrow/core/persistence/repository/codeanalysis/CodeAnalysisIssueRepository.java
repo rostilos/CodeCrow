@@ -78,7 +78,6 @@ public interface CodeAnalysisIssueRepository extends JpaRepository<CodeAnalysisI
      * Find all issues for a specific file across ALL analyses on the given branch.
      * Used by the source code viewer to show every issue for a file, not just those
      * from one particular analysis.
-     * Also used by BranchIssueMappingService to scope issue mapping to the correct branch.
      */
     @org.springframework.transaction.annotation.Transactional(readOnly = true)
     default List<CodeAnalysisIssue> findByProjectIdAndBranchNameAndFilePath(Long projectId, String branchName, String filePath) {
@@ -111,25 +110,32 @@ public interface CodeAnalysisIssueRepository extends JpaRepository<CodeAnalysisI
 
     // ── PR-level issue queries (join through analysis.prNumber) ──────────────
 
-    /**
-     * Find all issues across all analyses for a specific PR.
-     * Used by the PR-level source code viewer to show issue counts per file.
-     */
-    @Query("SELECT cai FROM CodeAnalysisIssue cai " +
-            "WHERE cai.analysis.project.id = :projectId " +
-            "AND cai.analysis.prNumber = :prNumber " +
-            "ORDER BY cai.filePath ASC, cai.lineNumber ASC")
-    List<CodeAnalysisIssue> findByProjectIdAndPrNumber(
-            @Param("projectId") Long projectId,
-            @Param("prNumber") Long prNumber);
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    default List<CodeAnalysisIssue> findByProjectIdAndPrNumber(Long projectId, Long prNumber) {
+        return findByProjectIdAndPrNumberIn(projectId, java.util.Set.of(prNumber));
+    }
+
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    default List<CodeAnalysisIssue> findByProjectIdAndPrNumberIn(Long projectId, java.util.Set<Long> prNumbers) {
+        var issues = findPrIssuesWithoutAnalysis(projectId, prNumbers);
+        initializeHistoryAnalyses(projectId, issues);
+        return issues;
+    }
 
     @Query("SELECT cai FROM CodeAnalysisIssue cai " +
-            "WHERE cai.analysis.project.id = :projectId " +
-            "AND cai.analysis.prNumber IN :prNumbers " +
-            "ORDER BY cai.analysis.prNumber ASC, cai.filePath ASC, cai.lineNumber ASC")
-    List<CodeAnalysisIssue> findByProjectIdAndPrNumberIn(
+            "WHERE cai.analysis.project.id = :projectId AND cai.analysis.prNumber IN :prNumbers " +
+            "ORDER BY cai.analysis.id DESC, cai.id DESC")
+    List<CodeAnalysisIssue> findPrIssuesWithoutAnalysis(
             @Param("projectId") Long projectId,
             @Param("prNumbers") java.util.Set<Long> prNumbers);
+
+    @Query("SELECT i FROM CodeAnalysisIssue i JOIN i.analysis a " +
+            "WHERE a.project.id = :projectId AND a.branchName = :branch AND a.commitHash = :commit " +
+            "AND a.analysisType = org.rostilos.codecrow.core.model.codeanalysis.AnalysisType.BRANCH_ANALYSIS " +
+            "AND a.status = org.rostilos.codecrow.core.model.codeanalysis.AnalysisStatus.ACCEPTED " +
+            "AND i.resolved = false ORDER BY a.id DESC, i.id DESC")
+    List<CodeAnalysisIssue> findDirectPushIssues(@Param("projectId") Long projectId,
+            @Param("branch") String branch, @Param("commit") String commit);
 
     /**
      * Find all issues for a specific file across all analyses for a PR.
@@ -143,46 +149,6 @@ public interface CodeAnalysisIssueRepository extends JpaRepository<CodeAnalysisI
     List<CodeAnalysisIssue> findByProjectIdAndPrNumberAndFilePath(
             @Param("projectId") Long projectId,
             @Param("prNumber") Long prNumber,
-            @Param("filePath") String filePath);
-
-    /**
-     * Find PR issues for branch merge mapping ordered by newest PR iteration first.
-     * The caller filters resolved issues after loading so historical resolved rows
-     * remain queryable for audit, but never get mapped as active branch issues.
-     */
-    @org.springframework.transaction.annotation.Transactional(readOnly = true)
-    default List<CodeAnalysisIssue> findByProjectIdAndPrNumberAndFilePathNewestFirst(Long projectId, Long prNumber, String filePath) {
-        var issues = findPrFileIssuesWithoutAnalysis(projectId, prNumber, filePath);
-        initializeHistoryAnalyses(projectId, issues);
-        return issues;
-    }
-
-    @Query("SELECT cai FROM CodeAnalysisIssue cai " +
-            "WHERE cai.analysis.project.id = :projectId " +
-            "AND cai.analysis.prNumber = :prNumber " +
-            "AND cai.filePath = :filePath " +
-            "ORDER BY cai.analysis.prVersion DESC, cai.lineNumber ASC, cai.analysis.createdAt DESC")
-    List<CodeAnalysisIssue> findPrFileIssuesWithoutAnalysis(
-            @Param("projectId") Long projectId,
-            @Param("prNumber") Long prNumber,
-            @Param("filePath") String filePath);
-
-    @org.springframework.transaction.annotation.Transactional(readOnly = true)
-    default List<CodeAnalysisIssue> findByProjectIdAndPrNumberInAndFilePathNewestFirst(Long projectId, java.util.Set<Long> prNumbers, String filePath) {
-        var issues = findMultiPrFileIssuesWithoutAnalysis(projectId, prNumbers, filePath);
-        initializeHistoryAnalyses(projectId, issues);
-        return issues;
-    }
-
-    @Query("SELECT cai FROM CodeAnalysisIssue cai " +
-            "WHERE cai.analysis.project.id = :projectId " +
-            "AND cai.analysis.prNumber IN :prNumbers " +
-            "AND cai.filePath = :filePath " +
-            "ORDER BY cai.analysis.prNumber ASC, cai.analysis.prVersion DESC, " +
-            "cai.lineNumber ASC, cai.analysis.createdAt DESC")
-    List<CodeAnalysisIssue> findMultiPrFileIssuesWithoutAnalysis(
-            @Param("projectId") Long projectId,
-            @Param("prNumbers") java.util.Set<Long> prNumbers,
             @Param("filePath") String filePath);
 
     /**

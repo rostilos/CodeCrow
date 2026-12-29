@@ -13,6 +13,15 @@ import org.springframework.stereotype.Component;
 @Component
 public class BitbucketCloudWebhookParser {
     
+    public static void copyPullRequestMetadata(WebhookPayload payload,
+            org.rostilos.codecrow.analysisengine.dto.request.processor.PrProcessRequest request) {
+        if (payload.rawPayload() == null) return;
+        JsonNode pr = payload.rawPayload().path("pullrequest");
+        request.prTitle = pr.path("title").asText(null);
+        request.prDescription = pr.path("description").asText(null);
+        request.targetCommitHash = pr.path("destination").path("commit").path("hash").asText(null);
+    }
+
     /**
      * Parse a Bitbucket Cloud webhook payload.
      *

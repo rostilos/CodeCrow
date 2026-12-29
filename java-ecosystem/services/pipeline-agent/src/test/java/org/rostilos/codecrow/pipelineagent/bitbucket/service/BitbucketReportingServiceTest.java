@@ -61,7 +61,7 @@ class BitbucketReportingServiceTest {
         service = new BitbucketReportingService(
                 reportGenerator, vcsClientProvider, vcsRepoBindingRepository);
 
-        analysis = mock(CodeAnalysis.class);
+        analysis = new CodeAnalysis();
         project = mock(Project.class);
         summary = mock(AnalysisSummary.class);
 
@@ -71,7 +71,7 @@ class BitbucketReportingServiceTest {
         when(repoInfo.getRepoWorkspace()).thenReturn("workspace");
         when(repoInfo.getRepoSlug()).thenReturn("repo");
         when(repoInfo.getVcsConnection()).thenReturn(connection);
-        when(analysis.getCommitHash()).thenReturn("head-sha");
+        analysis.setCommitHash("head-sha");
 
         AnalysisSummary.IssueSummary issue = issue("src/App.java", 12, "Validate the caller");
         when(summary.getIssues()).thenReturn(List.of(issue));
@@ -135,8 +135,10 @@ class BitbucketReportingServiceTest {
             return chain.proceed(request);
         });
         when(vcsClientProvider.getHttpClient(org.mockito.ArgumentMatchers.any())).thenReturn(builder.build());
-        when(reportGenerator.createReviewChecksMarkdown(analysis, 77L)).thenReturn(
-                scenario.equals("resolved") ? "" : "### Composer audit\n20 open dependency advisories\n[View](https://app.example?reviewCheckId=composer-audit)");
+        if (!scenario.equals("read-failure")) {
+            when(reportGenerator.createReviewChecksMarkdown(analysis, 77L)).thenReturn(
+                    scenario.equals("resolved") ? "" : "### Composer audit\n20 open dependency advisories\n[View](https://app.example?reviewCheckId=composer-audit)");
+        }
 
         service.postAnalysisResults(analysis, project, 42L, 77L, "99");
 
@@ -191,6 +193,23 @@ class BitbucketReportingServiceTest {
     }
 
     @Test
+    void rateLimitedInlinePublicationStopsBeforeAnotherWrite() {
+        when(summary.getIssues()).thenReturn(List.of(issue("a.java", 1, "One"), issue("b.java", 2, "Two")));
+        List<String> calls = new ArrayList<>();
+        var http = new OkHttpClient.Builder().addInterceptor(chain -> {
+            calls.add(chain.request().method());
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(calls.size() == 1 ? 200 : 429).message("fixture")
+                    .body(ResponseBody.create("{\"values\":[]}", MediaType.get("application/json"))).build();
+        }).build();
+        when(vcsClientProvider.getHttpClient(org.mockito.ArgumentMatchers.any())).thenReturn(http);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                service.postAnalysisResults(analysis, project, 42L, 77L, "99"))
+                .isInstanceOf(org.rostilos.codecrow.vcsclient.VcsRateLimitException.class);
+        assertThat(calls).containsExactly("GET", "POST");
+    }
+
+    @Test
     void oneRejectedAnchorDoesNotPreventOtherInlineCommentsOrReport() {
         when(summary.getIssues()).thenReturn(List.of(
                 issue("src/First.java", 10, "First issue"),
@@ -220,8 +239,15 @@ class BitbucketReportingServiceTest {
         List<CapturedRequest> requests = new ArrayList<>();
         when(vcsClientProvider.getHttpClient(org.mockito.ArgumentMatchers.any()))
                 .thenReturn(cleanupCapturingClient(requests));
+        when(reportGenerator.createReviewChecksMarkdown(analysis, 77L)).thenReturn("updated checks");
 
         service.postAnalysisResults(analysis, project, 42L, 77L, "99");
+
+        assertThat(requests.stream().filter(r -> r.method().equals("GET"))).hasSize(2);
+        assertThat(requests.subList(0, 2)).allMatch(r -> r.method().equals("GET"));
+        assertThat(requests).anyMatch(r -> r.method().equals("PUT") && r.path().endsWith("/605"));
+        assertThat(indexOf(requests, "DELETE", "/2.0/repositories/workspace/repo/pullrequests/42/comments/604"))
+                .isGreaterThan(indexOf(requests, "PUT", "/2.0/repositories/workspace/repo/pullrequests/42/comments/99"));
 
         assertThat(requests).anyMatch(request ->
                 request.method().equals("DELETE")
@@ -304,7 +330,6 @@ class BitbucketReportingServiceTest {
     }
 
     private OkHttpClient cleanupCapturingClient(List<CapturedRequest> requests) {
-        AtomicInteger commentListRequests = new AtomicInteger();
         Interceptor interceptor = chain -> {
             Request request = chain.request();
             Buffer buffer = new Buffer();
@@ -317,13 +342,15 @@ class BitbucketReportingServiceTest {
 
             String responseJson = "{}";
             if (request.method().equals("GET") && path.endsWith("/pullrequests/42/comments")) {
-                if (commentListRequests.getAndIncrement() == 0) {
-                    responseJson = "{\"values\":[{\"id\":600,\"content\":{\"raw\":\"old [codecrow-inline-issue]: #\"}}]}";
-                } else if (commentListRequests.get() == 2) {
-                    responseJson = "{\"values\":[{\"id\":601,\"content\":{\"raw\":\"old <!-- codecrow-inline-issue -->\"}}]}";
-                } else {
-                    responseJson = "{\"values\":[{\"id\":602,\"content\":{\"raw\":\"old <!-- codecrow-issues -->\"}}]}";
-                }
+                responseJson = request.url().queryParameter("page") == null ? """
+                        {"values":[{"id":600,"content":{"raw":"old [codecrow-inline-issue]: #"}},
+                                   {"id":601,"content":{"raw":"old <!-- codecrow-inline-issue -->"}}],
+                         "next":"https://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests/42/comments?page=2"}
+                        """ : """
+                        {"values":[{"id":602,"content":{"raw":"old <!-- codecrow-issues -->"}},
+                                   {"id":604,"content":{"raw":"[codecrow-review]: #"}},
+                                   {"id":605,"content":{"raw":"[codecrow-review-checks]: #"}}]}
+                        """;
             } else if (request.method().equals("POST")
                     && path.endsWith("/pullrequests/42/comments")) {
                 responseJson = "{\"id\":603}";

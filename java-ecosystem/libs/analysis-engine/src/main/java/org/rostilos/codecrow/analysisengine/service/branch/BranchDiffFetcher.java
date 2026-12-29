@@ -24,65 +24,29 @@ public class BranchDiffFetcher {
 
         String lastSuccessfulCommit = existingBranch != null
                 ? existingBranch.getLastSuccessfulCommitHash() : null;
-        boolean isFirstAnalysis = lastSuccessfulCommit == null;
-        String rawDiff = null;
-
-        // ── First-analysis fast path ──────────────────────────────────────
-        // On a brand-new project/branch (no prior successful analysis), DAG
-        // or aggregated diffs can cover the ENTIRE commit history — e.g. when
-        // a merged PR's commits create an analyzed ancestor on a different
-        // parent line, the range diff ancestor..HEAD spans every file in the
-        // repo.  Instead: use the PR diff if a merge triggered the analysis
-        // (scoped to just the PR's changes), or the single HEAD commit diff.
-        if (isFirstAnalysis) {
-            if (prNumber != null) {
-                try {
-                    rawDiff = client.getPullRequestDiff(
-                            vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(), prNumber);
-                    if (rawDiff != null && !rawDiff.isBlank()) {
-                        log.info("First analysis: using PR #{} diff for branch {} (scoped to PR changes only)",
-                                prNumber, request.getTargetBranchName());
-                        return rawDiff;
-                    }
-                } catch (Exception e) {
-            VcsRateLimitException.rethrowIfRateLimited(e);
-                    log.warn("First analysis: PR #{} diff fetch failed, falling back to commit diff: {}",
-                            prNumber, e.getMessage());
-                }
-            }
-            rawDiff = client.getCommitDiff(
-                    vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(),
-                    request.getCommitHash());
-            log.info("First analysis for branch {} — using single commit diff to establish baseline",
-                    request.getTargetBranchName());
-            return rawDiff;
-        }
-
-        // ── Subsequent analysis: multi-tier diff strategy ─────────────────
-
-        // Tier 0: PR diff — most precise scope when a PR merge triggered this.
-        // The PR diff is exactly the set of changes the PR introduced, with no
-        // risk of picking up unrelated commits from range diffs.
+        String rawDiff;
         if (prNumber != null) {
             try {
-                rawDiff = client.getPullRequestDiff(
-                        vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(), prNumber);
-                if (rawDiff != null && !rawDiff.isBlank()) {
-                    log.info("Using PR #{} diff for branch analysis on {} (precisely scoped to merged changes)",
-                            prNumber, request.getTargetBranchName());
-                    return rawDiff;
-                }
-            } catch (Exception e) {
-            VcsRateLimitException.rethrowIfRateLimited(e);
-                log.warn("PR #{} diff fetch failed, falling back to range diff: {}", prNumber, e.getMessage());
+                rawDiff = client.getMergedPullRequestDiff(vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(),
+                        prNumber, lastSuccessfulCommit, request.getCommitHash());
+                if (rawDiff != null && !rawDiff.isBlank()) return rawDiff;
+            } catch (IOException e) {
+                VcsRateLimitException.rethrowIfRateLimited(e);
+                if (Thread.currentThread().isInterrupted()) throw e;
+                log.warn("PR #{} diff unavailable, using branch diff: {}", prNumber, e.getMessage());
             }
+        }
+
+        // Without a previous baseline, aggregating history could include the entire repository.
+        if (lastSuccessfulCommit == null) {
+            return client.getCommitDiff(vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(), request.getCommitHash());
         }
 
         // Tier 1: Range diff from lastKnownHeadCommit (for direct pushes / no PR context)
         rawDiff = tryDagDiff(rangeCtx, request, client, vcsRepoInfoImpl, unanalyzedCommits);
 
         // Tier 2: Range diff from lastSuccessfulCommit
-        if (rawDiff == null) {
+        if (rawDiff == null && !java.util.Objects.equals(lastSuccessfulCommit, rangeCtx.getDiffBase())) {
             rawDiff = tryDeltaDiff(lastSuccessfulCommit, request, client, vcsRepoInfoImpl);
         }
 
@@ -168,7 +132,7 @@ public class BranchDiffFetcher {
         for (int i = 0; i < maxCommits; i++) {
             String hash = unanalyzedCommits.get(i);
             try {
-                String commitDiff = client.getCommitDiff(
+                String commitDiff = client.getHistoryCommitDiff(
                         vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(), hash);
                 if (commitDiff != null && !commitDiff.isBlank()) {
                     aggregatedDiff.append(commitDiff);
@@ -178,7 +142,7 @@ public class BranchDiffFetcher {
                     fetchedCount++;
                 }
             } catch (Exception e) {
-            VcsRateLimitException.rethrowIfRateLimited(e);
+                VcsRateLimitException.rethrowIfRateLimited(e);
                 log.warn("Failed to fetch diff for commit {} (skipping): {}",
                         shortHash(hash), e.getMessage());
             }

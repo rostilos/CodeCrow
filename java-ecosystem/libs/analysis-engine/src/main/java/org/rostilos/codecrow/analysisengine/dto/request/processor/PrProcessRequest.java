@@ -23,6 +23,10 @@ public class PrProcessRequest implements AnalysisProcessRequest {
     @NotBlank(message = "Commit hash is required")
     public String commitHash;
 
+    /** Destination pinned by the provider event, never supplied by a pipeline action. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public String targetCommitHash;
+
     @NotNull(message = "Specify analysis type")
     public AnalysisType analysisType;
     

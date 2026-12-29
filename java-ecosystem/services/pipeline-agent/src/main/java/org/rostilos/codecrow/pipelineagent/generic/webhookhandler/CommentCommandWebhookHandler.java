@@ -12,6 +12,7 @@ import org.rostilos.codecrow.core.model.vcs.VcsConnection;
 import org.rostilos.codecrow.core.persistence.repository.codeanalysis.PrSummarizeCacheRepository;
 import org.rostilos.codecrow.core.service.CodeAnalysisService;
 import org.rostilos.codecrow.analysisengine.dto.request.processor.PrProcessRequest;
+import org.rostilos.codecrow.pipelineagent.bitbucket.webhookhandler.BitbucketCloudWebhookParser;
 import org.rostilos.codecrow.analysisengine.exception.AnalysisLockedException;
 import org.rostilos.codecrow.analysisengine.exception.DiffTooLargeException;
 import org.rostilos.codecrow.analysisengine.processor.analysis.PullRequestAnalysisProcessor;
@@ -394,9 +395,13 @@ public class CommentCommandWebhookHandler implements WebhookHandler {
             request.analysisType = AnalysisType.PR_REVIEW;
             request.prAuthorId = payload.prAuthorId();
             request.prAuthorUsername = payload.prAuthorUsername();
+            if (payload.provider() == EVcsProvider.BITBUCKET_CLOUD) {
+                BitbucketCloudWebhookParser.copyPullRequestMetadata(payload, request);
+            }
             
             // Fetch PR details from API if branch info is missing (e.g., for GitHub issue_comment events)
-            if (request.sourceBranchName == null || request.targetBranchName == null) {
+            if (payload.provider() != EVcsProvider.BITBUCKET_CLOUD
+                    && (request.sourceBranchName == null || request.targetBranchName == null)) {
                 log.info("Branch info missing from webhook payload, fetching PR details from API...");
                 try {
                     PrDetails prDetails = fetchPrDetails(project, request.pullRequestId.intValue());
@@ -623,7 +628,8 @@ public class CommentCommandWebhookHandler implements WebhookHandler {
      */
     private WebhookPayload enrichPayloadWithPrDetails(WebhookPayload payload, Project project) {
         // If we already have all the required info, return as-is
-        if (payload.sourceBranch() != null && payload.commitHash() != null) {
+        if (payload.sourceBranch() != null && payload.commitHash() != null
+                && (payload.provider() != EVcsProvider.BITBUCKET_CLOUD || payload.targetBranch() != null)) {
             return payload;
         }
         
@@ -695,7 +701,7 @@ public class CommentCommandWebhookHandler implements WebhookHandler {
                     ? prData.headCommit()
                     : payload.commitHash();
             
-            // Enrich rawPayload with PR title/description if not already present
+            // Keep the target pin from the same response as the resolved source.
             JsonNode enrichedRawPayload = enrichBitbucketRawPayload(payload.rawPayload(), prData);
             
             log.info("Enriched Bitbucket payload: sourceBranch={}, targetBranch={}", sourceBranch, targetBranch);
@@ -725,24 +731,22 @@ public class CommentCommandWebhookHandler implements WebhookHandler {
     }
     
     /**
-     * Enrich Bitbucket rawPayload with PR title/description if not already present.
+     * Complete partial Bitbucket comment payloads without changing the original event.
      */
     private JsonNode enrichBitbucketRawPayload(
             JsonNode rawPayload,
             VcsPullRequest prData
     ) {
-        if (rawPayload != null && rawPayload.has("pullrequest")) {
-            return rawPayload; // Already has PR data from the webhook
-        }
         com.fasterxml.jackson.databind.node.ObjectNode enriched;
         if (rawPayload != null && rawPayload.isObject()) {
             enriched = rawPayload.deepCopy();
         } else {
             enriched = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
         }
-        com.fasterxml.jackson.databind.node.ObjectNode prNode = enriched.putObject("pullrequest");
-        prNode.put("title", prData.title());
-        prNode.put("description", prData.description());
+        var prNode = enriched.withObject("/pullrequest");
+        if (prData.title() != null) prNode.put("title", prData.title());
+        if (prData.description() != null) prNode.put("description", prData.description());
+        prNode.withObject("/destination/commit").put("hash", prData.targetHeadCommit());
         return enriched;
     }
 

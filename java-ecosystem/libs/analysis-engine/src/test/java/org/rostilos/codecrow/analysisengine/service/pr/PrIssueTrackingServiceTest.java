@@ -61,7 +61,7 @@ class PrIssueTrackingServiceTest {
         previous.addIssue(oldIssue);
         current.addIssue(issue(101L, "src/App.txt", 2, "riskyCall();", source));
 
-        service.trackPrIteration(current, previous, Map.of("src/App.txt", source), Map.of("src/App.txt", source));
+        service.trackPrIteration(current, previous, Map.of("src/App.txt", source));
 
         assertThat(current.getIssues().get(0).isResolved()).isTrue();
         assertThat(current.getTotalIssues()).isZero();
@@ -80,8 +80,7 @@ class PrIssueTrackingServiceTest {
 
         PrIssueTrackingService.TrackingSummary summary = service.trackPrIteration(
                 current, previous,
-                Map.of("src/App.txt", currentContent),
-                Map.of("src/App.txt", previousContent));
+                Map.of("src/App.txt", currentContent));
 
         assertThat(prevIssue.isResolved()).isFalse();
         assertThat(summary.resolvedCount()).isZero();
@@ -101,8 +100,7 @@ class PrIssueTrackingServiceTest {
 
         PrIssueTrackingService.TrackingSummary summary = service.trackPrIteration(
                 current, previous,
-                Map.of("src/App.txt", currentContent),
-                Map.of("src/App.txt", previousContent));
+                Map.of("src/App.txt", currentContent));
 
         assertThat(prevIssue.isResolved()).isTrue();
         assertThat(prevIssue.getResolvedByPr()).isEqualTo(42L);
