@@ -180,15 +180,39 @@ class BranchDiffFetcherTest {
                     .thenThrow(new IOException("not reachable"));
             when(client.getCommitRangeDiff("ws", "repo", "prev-success", "new-head"))
                     .thenThrow(new IOException("not reachable"));
-            when(client.getHistoryCommitDiff("ws", "repo", "c1"))
+            when(client.getCommitDiff("ws", "repo", "c1"))
                     .thenReturn("diff1");
-            when(client.getHistoryCommitDiff("ws", "repo", "c2"))
+            when(client.getCommitDiff("ws", "repo", "c2"))
                     .thenReturn("diff2");
 
             String diff = fetcher.fetchDiff(request, existingBranch, ctx,
                     client, vcsRepoInfo, null, List.of("c1", "c2"));
 
             assertThat(diff).contains("diff1").contains("diff2");
+        }
+
+        @Test
+        void failedCommitDoesNotTurnAnIncompleteRangeIntoASuccessfulReview() throws IOException {
+            var commits = List.of("c1", "new-head");
+            var ctx = new CommitRangeContext(commits, "prev-success", false);
+            when(client.getCommitRangeDiff("ws", "repo", "prev-success", "new-head"))
+                    .thenThrow(new IOException("range unavailable"));
+            when(client.getCommitDiff("ws", "repo", "c1")).thenReturn("first");
+            when(client.getCommitDiff("ws", "repo", "new-head")).thenThrow(new IOException("missing patch"));
+            assertThatThrownBy(() -> fetcher.fetchDiff(makeRequest("main", "new-head"), existingBranch,
+                    ctx, client, vcsRepoInfo, null, commits)).isInstanceOf(IOException.class).hasMessage("missing patch");
+            verify(client, times(1)).getCommitDiff("ws", "repo", "new-head");
+        }
+
+        @Test
+        void rangeLargerThanTheFallbackBudgetDoesNotAcceptAPrefix() throws IOException {
+            var commits = java.util.stream.IntStream.range(0, 51).mapToObj(i -> "commit-" + i).toList();
+            var ctx = new CommitRangeContext(commits, "prev-success", false);
+            when(client.getCommitRangeDiff("ws", "repo", "prev-success", "new-head"))
+                    .thenThrow(new IOException("range unavailable"));
+            assertThatThrownBy(() -> fetcher.fetchDiff(makeRequest("main", "new-head"), existingBranch,
+                    ctx, client, vcsRepoInfo, null, commits)).isInstanceOf(IOException.class);
+            verify(client, never()).getCommitDiff(anyString(), anyString(), anyString());
         }
 
         @Test

@@ -144,6 +144,25 @@ class BitbucketAiClientServiceTest {
     }
 
     @Test
+    void providerMetadataStillAllowsNativeDiffWhenNoEventPinsExist() throws Exception {
+        when(client.getPullRequest("ws", "repo", 7L)).thenReturn(
+                new VcsPullRequest(7, "provider", "", "feature", "main", TARGET, SOURCE, "OPEN", false, null));
+        when(client.getCommitRangeDiff("ws", "repo", TARGET, SOURCE)).thenThrow(new java.io.IOException("range"));
+        when(client.getPullRequestDiff("ws", "repo", 7L)).thenReturn(DIFF);
+        assertThat(review().getRawDiff()).isEqualTo(DIFF);
+    }
+
+    @Test
+    void pinnedWebhookNeverUsesALiveDiffAfterRangeFailure() throws Exception {
+        request.targetCommitHash = TARGET;
+        var failure = new java.io.IOException("Pinned range unavailable");
+        when(client.getCommitRangeDiff("ws", "repo", TARGET, SOURCE)).thenThrow(failure);
+        when(client.getPullRequestDiff("ws", "repo", 7L)).thenReturn(DIFF);
+        assertThatThrownBy(this::review).hasCause(failure);
+        verify(client, never()).getPullRequestDiff(anyString(), anyString(), anyLong());
+    }
+
+    @Test
     void unresolvableComparisonRetainsCooldownAndDoesNotStartAnotherDiffRead() throws Exception {
         request.targetCommitHash = TARGET;
         when(client.getCommitRangeDiff("ws", "repo", TARGET, SOURCE)).thenThrow(limited);

@@ -113,24 +113,52 @@ public final class AnchoredIssueIdentity {
     private static final class Group {
         final List<CodeAnalysisIssue> versions = new ArrayList<>();
         final Set<String> keys = new HashSet<>();
+        final Set<Integer> reviews = new HashSet<>();
     }
 
     public static List<List<CodeAnalysisIssue>> groupByIdentity(
             Collection<CodeAnalysisIssue> issues, Function<CodeAnalysisIssue, List<String>> identities) {
+        return link(issues.stream().map(List::of).toList(), identities, false);
+    }
+
+    static List<List<CodeAnalysisIssue>> link(List<List<CodeAnalysisIssue>> chains,
+            Function<CodeAnalysisIssue, List<String>> identities, boolean distinctReviews) {
         Map<String, Group> index = new HashMap<>();
         Set<Group> groups = new LinkedHashSet<>();
-        for (var issue : issues) {
-            var keys = identities.apply(issue);
-            var matches = keys.stream().map(index::get).filter(Objects::nonNull).distinct().toList();
-            var group = matches.isEmpty() ? new Group() : matches.get(0);
-            group.versions.add(issue);
-            for (var other : matches) {
-                if (other == group) continue;
+        Set<String> ambiguous = new HashSet<>();
+        for (var chain : chains) {
+            Group group = null;
+            var reviews = new HashSet<Integer>();
+            var keys = new LinkedHashSet<String>();
+            for (var issue : chain) {
+                keys.addAll(identities.apply(issue));
+                // A transient duplicate in model output has no independent persisted identity yet.
+                if (distinctReviews && issue.getId() != null && issue.getAnalysis() != null
+                        && issue.getAnalysis().getPrVersion() != null) {
+                    reviews.add(issue.getAnalysis().getPrVersion());
+                }
+            }
+            for (String key : keys) {
+                var other = index.get(key);
+                if (other == null || other == group || ambiguous.contains(key)) continue;
+                if (!Collections.disjoint(reviews, other.reviews)
+                        || group != null && !Collections.disjoint(group.reviews, other.reviews)) {
+                    ambiguous.add(key);
+                    continue;
+                }
+                if (group == null) {
+                    group = other;
+                    continue;
+                }
                 groups.remove(other);
                 group.versions.addAll(other.versions);
+                group.reviews.addAll(other.reviews);
                 group.keys.addAll(other.keys);
                 for (String alias : other.keys) index.put(alias, group);
             }
+            if (group == null) group = new Group();
+            group.versions.addAll(chain);
+            group.reviews.addAll(reviews);
             groups.add(group);
             group.keys.addAll(keys);
             for (String key : keys) index.put(key, group);

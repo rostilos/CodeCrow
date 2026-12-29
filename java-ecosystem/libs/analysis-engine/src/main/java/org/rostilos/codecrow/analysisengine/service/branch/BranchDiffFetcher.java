@@ -52,7 +52,7 @@ public class BranchDiffFetcher {
 
         // Tier 2.5: Aggregate individual commit diffs when range diff failed.
         if (rawDiff == null && !unanalyzedCommits.isEmpty()) {
-            rawDiff = tryAggregatedCommitDiffs(unanalyzedCommits, client, vcsRepoInfoImpl);
+            return aggregateCommitDiffs(unanalyzedCommits, client, vcsRepoInfoImpl);
         }
 
         // Tier 3: Single commit diff (last resort)
@@ -88,6 +88,7 @@ public class BranchDiffFetcher {
             return diff;
         } catch (IOException e) {
             VcsRateLimitException.rethrowIfRateLimited(e);
+            if (Thread.currentThread().isInterrupted()) throw e;
             log.warn("Range diff failed (base {} may be unreachable), falling back: {}",
                     shortHash(rangeCtx.getDiffBase()), e.getMessage());
             return null;
@@ -114,47 +115,30 @@ public class BranchDiffFetcher {
             return diff;
         } catch (IOException e) {
             VcsRateLimitException.rethrowIfRateLimited(e);
+            if (Thread.currentThread().isInterrupted()) throw e;
             log.warn("Delta diff failed (base commit {} may no longer exist), falling back: {}",
                     shortHash(lastSuccessfulCommit), e.getMessage());
             return null;
         }
     }
 
-    private String tryAggregatedCommitDiffs(List<String> unanalyzedCommits,
-                                            VcsClient client, VcsRepoInfoImpl vcsRepoInfoImpl) throws IOException {
-        int maxCommits = Math.min(unanalyzedCommits.size(), 50);
-        log.info("Range diff unavailable — aggregating individual diffs for {} of {} unanalyzed commits",
-                maxCommits, unanalyzedCommits.size());
-
-        StringBuilder aggregatedDiff = new StringBuilder();
-        int fetchedCount = 0;
-
-        for (int i = 0; i < maxCommits; i++) {
-            String hash = unanalyzedCommits.get(i);
-            try {
-                String commitDiff = client.getHistoryCommitDiff(
-                        vcsRepoInfoImpl.workspace(), vcsRepoInfoImpl.repoSlug(), hash);
-                if (commitDiff != null && !commitDiff.isBlank()) {
-                    aggregatedDiff.append(commitDiff);
-                    if (!commitDiff.endsWith("\n")) {
-                        aggregatedDiff.append("\n");
-                    }
-                    fetchedCount++;
-                }
-            } catch (Exception e) {
-                VcsRateLimitException.rethrowIfRateLimited(e);
-                log.warn("Failed to fetch diff for commit {} (skipping): {}",
-                        shortHash(hash), e.getMessage());
-            }
+    private String aggregateCommitDiffs(List<String> commits, VcsClient client, VcsRepoInfoImpl repo)
+            throws IOException {
+        // The caller records every commit as covered. A partial aggregate cannot satisfy that contract.
+        if (commits.size() > 50) {
+            throw new IOException("Range diff unavailable for " + commits.size() + " commits (fallback limit 50)");
         }
-
-        if (fetchedCount > 0) {
-            String result = aggregatedDiff.toString();
-            log.info("Aggregated {} individual commit diffs ({} chars) as fallback for empty range diff",
-                    fetchedCount, result.length());
-            return result;
+        log.info("Range diff unavailable, aggregating {} commit diffs", commits.size());
+        var result = new StringBuilder();
+        for (String hash : commits) {
+            if (Thread.currentThread().isInterrupted()) throw new IOException("Commit diff aggregation interrupted");
+            String diff = client.getCommitDiff(repo.workspace(), repo.repoSlug(), hash);
+            if (diff == null) throw new IOException("Missing diff for commit " + shortHash(hash));
+            if (diff.isBlank()) continue;
+            result.append(diff);
+            if (!diff.endsWith("\n")) result.append('\n');
         }
-        return null;
+        return result.toString();
     }
 
     private static String shortHash(String hash) {

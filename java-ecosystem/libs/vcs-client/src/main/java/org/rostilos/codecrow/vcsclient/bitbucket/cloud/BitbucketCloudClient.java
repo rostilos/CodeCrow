@@ -1170,11 +1170,11 @@ public class BitbucketCloudClient implements VcsClient {
         try {
             return getPullRequestDiff(workspace, repo, number);
         } catch (org.rostilos.codecrow.vcsclient.VcsRateLimitException limited) {
+            if (!BitbucketGitRepository.isCommit(previous) || previous.equalsIgnoreCase(head)) throw limited;
             try {
                 var local = git(workspace, repo);
                 log.warn("Merged PR diff rate limited, using the pinned branch transition for PR #{}", number);
-                return BitbucketGitRepository.isCommit(previous) && !previous.equals(head)
-                        ? local.rangeDiff(previous, head) : local.commitDiff(head);
+                return local.rangeDiff(previous, head);
             } catch (IOException unavailable) {
                 limited.addSuppressed(unavailable);
                 throw limited;

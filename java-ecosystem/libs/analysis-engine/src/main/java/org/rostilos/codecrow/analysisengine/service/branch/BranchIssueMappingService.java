@@ -89,7 +89,8 @@ public class BranchIssueMappingService {
         for (var existing : branchIssueRepository.findByBranchId(branch.getId())) {
             if (existing.getOriginIssue() != null) origins.put(existing.getOriginIssue().getId(), existing);
             if (!existing.isResolved()) {
-                for (String key : identities(existing)) active.put(key, existing);
+                for (String key : identities(existing)) active.putIfAbsent(key, existing);
+                if (existing.getContentFingerprint() != null) active.put(existing.getContentFingerprint(), existing);
             } else {
                 if (existing.getOriginAnalysisId() != null) {
                     for (String key : identities(existing)) {
@@ -130,11 +131,20 @@ public class BranchIssueMappingService {
                 imported++;
             } else if (existing.isResolved()) {
                 continue;
-            } else if (issue.getId() != null && origins.get(issue.getId()) == existing) {
+            } else if (issue.getId() != null && existing.getOriginIssue() != null
+                    && issue.getId().equals(existing.getOriginIssue().getId())) {
                 if (existing.getSeverity() == issue.getSeverity()) continue;
                 existing.setSeverity(issue.getSeverity());
             } else if (analysisId != null && existing.getOriginAnalysisId() != null
                     && analysisId > existing.getOriginAnalysisId()) {
+                var owner = active.get(AnchoredIssueIdentity.forBranchStorage(issue));
+                if (owner != null && owner != existing) {
+                    log.warn("Skipping conflicting refresh of branch issue {} on branch {}: fingerprint owned by {}",
+                            existing.getId(), branch.getId(), owner.getId());
+                    continue;
+                }
+                for (String key : identities(existing)) active.remove(key, existing);
+                active.remove(existing.getContentFingerprint(), existing);
                 existing.refreshFrom(issue);
             } else {
                 continue;

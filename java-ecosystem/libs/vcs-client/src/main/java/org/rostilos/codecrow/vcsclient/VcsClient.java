@@ -248,7 +248,7 @@ public interface VcsClient {
             String commitHash
     ) throws IOException;
 
-    /** Repeated reads for history enrichment and aggregation may require an already acquired local object. */
+    /** Optional history evidence may require an already acquired local object. Core diffs use getCommitDiff. */
     default String getHistoryCommitDiff(String workspace, String repo, String hash) throws IOException {
         return getCommitDiff(workspace, repo, hash);
     }

@@ -76,6 +76,34 @@ class PrIssueHistoryTest {
     }
 
     @Test
+    void explicitTrackingWinsWhenAnotherFindingsLineIsReused() {
+        String reason = "The request executes without checking workspace ownership.";
+        var resolved = issue(1, 10, 42, 1, reason);
+        resolved.setResolved(true);
+        resolved.setResolvedBy("manual");
+        var open = issue(2, 10, 42, 1, reason);
+        open.setTitle("Missing deletion check");
+        open.setLineNumber(20);
+        var moved = issue(3, 10, 42, 2, reason);
+        moved.setTitle(open.getTitle());
+        moved.setTrackedFromIssueId(open.getId());
+        var next = issue(4, 10, 42, 3, reason);
+        next.setTitle(open.getTitle());
+
+        for (var rows : List.of(List.of(resolved, open, moved, next), List.of(next, moved, resolved, open))) {
+            var findings = PrIssueHistory.summarize(rows);
+            assertThat(findings).hasSize(2);
+            assertThat(findings).filteredOn(PrIssueHistory.Finding::resolved)
+                    .extracting(PrIssueHistory.Finding::latest).containsExactly(resolved);
+            assertThat(findings).filteredOn(f -> !f.resolved()).singleElement()
+                    .satisfies(f -> assertThat(f.versions()).containsExactly(next, moved, open));
+        }
+        PrIssueHistory.reconcile(moved.getAnalysis(), List.of(resolved, open));
+        assertThat(moved.isResolved()).isFalse();
+        assertThat(moved.getManualStatusResolved()).isNull();
+    }
+
+    @Test
     void separatesProjectsPrsFilesSidesAndDifferentDefectsAtOneLine() {
         String reason = "The update path does not verify the current workspace.";
         var original = issue(1, 10, 42, 1, reason);

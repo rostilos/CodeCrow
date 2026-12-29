@@ -104,8 +104,8 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
     protected PullRequestData readPullRequest(VcsClient client, RepositoryInfo repository,
                                               PrProcessRequest request) throws IOException {
         var metadata = client.getPullRequest(repository.workspace(), repository.repoSlug(), request.getPullRequestId());
-        return pullRequestData(metadata.title(), metadata.description(), metadata.sourceBranch(), metadata.targetBranch(),
-                metadata.targetHeadCommit(), metadata.baseCommit(), metadata.headCommit());
+        return new PullRequestData(metadata.title(), metadata.description(), metadata.sourceBranch(), metadata.targetBranch(),
+                metadata.targetHeadCommit(), metadata.baseCommit(), metadata.headCommit(), false);
     }
 
     private List<AiAnalysisRequest> buildPullRequestAnalysis(
@@ -117,9 +117,9 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
         AIConnection aiConnection = aiConnectionResolver.resolve(project);
         String previousCommit = previousAnalysis.map(CodeAnalysis::getCommitHash).orElse(null);
         String currentCommit = request.getCommitHash();
-        PullRequestData pullRequest = pullRequestData(
+        PullRequestData pullRequest = new PullRequestData(
                 request.prTitle, request.prDescription, request.sourceBranchName, request.targetBranchName,
-                null, null, currentCommit);
+                null, null, currentCommit, false);
         PreparedDiff preparedDiff = PreparedDiff.empty(previousCommit, currentCommit);
 
         log.info("Building pull request analysis: project={}, AI model={}, provider={}, connection={}",
@@ -131,7 +131,7 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
                 pullRequest = readPullRequest(client, repository, request);
             } catch (IOException metadataError) {
                 org.rostilos.codecrow.vcsclient.VcsRateLimitException.rethrowIfRateLimited(metadataError);
-                if (Thread.currentThread().isInterrupted()) throw metadataError;
+                if (Thread.currentThread().isInterrupted() || hasText(request.targetCommitHash)) throw metadataError;
                 log.warn("PR metadata enrichment failed for project={}, PR={}; "
                                 + "continuing with webhook identity: {}",
                         project.getId(), request.getPullRequestId(), metadataError.getMessage());
@@ -156,7 +156,8 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
                             pullRequest.baseCommit(), pullRequest.headCommit());
                 } catch (IOException rangeError) {
                     org.rostilos.codecrow.vcsclient.VcsRateLimitException.rethrowIfRateLimited(rangeError);
-                    if (Thread.currentThread().isInterrupted()) throw rangeError;
+                    // The live PR may have advanced since the event that pinned this comparison.
+                    if (Thread.currentThread().isInterrupted() || pullRequest.pinned()) throw rangeError;
                     log.warn("Commit-range PR diff failed for project={}, PR={}; "
                                     + "using provider-native PR diff: {}",
                             project.getId(), request.getPullRequestId(), rangeError.getMessage());
@@ -477,24 +478,6 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
                 : getProvider().getId();
     }
 
-    protected final PullRequestData pullRequestData(
-            String title,
-            String description,
-            String sourceBranch,
-            String targetBranch,
-            String targetHeadCommit,
-            String baseCommit,
-            String headCommit) {
-        return new PullRequestData(
-                title,
-                description,
-                sourceBranch,
-                targetBranch,
-                targetHeadCommit,
-                baseCommit,
-                headCommit);
-    }
-
     protected static boolean isFullGitObjectId(String value) {
         return value != null && FULL_GIT_OBJECT_ID.matcher(value).matches();
     }
@@ -515,7 +498,10 @@ public abstract class AbstractVcsAiClientService implements VcsAiClientService {
             String targetBranch,
             String targetHeadCommit,
             String baseCommit,
-            String headCommit) {}
+            String headCommit,
+            boolean pinned) {
+        public PullRequestData {}
+    }
 
     private record CapabilityEnrichment(
             PrEnrichmentDataDto enrichment,

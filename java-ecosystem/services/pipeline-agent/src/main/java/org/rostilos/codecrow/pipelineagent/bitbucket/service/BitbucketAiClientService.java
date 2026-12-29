@@ -72,8 +72,8 @@ public class BitbucketAiClientService extends AbstractVcsAiClientService {
     }
 
     private PullRequestData eventData(PrProcessRequest request, String head, String target) {
-        return pullRequestData(request.prTitle, request.prDescription, request.sourceBranchName, request.targetBranchName,
-                target, target, head);
+        return new PullRequestData(request.prTitle, request.prDescription, request.sourceBranchName, request.targetBranchName,
+                target, target, head, true);
     }
 
     private String resolveTip(VcsClient client, RepositoryInfo repo, String branch, String revision) throws IOException {

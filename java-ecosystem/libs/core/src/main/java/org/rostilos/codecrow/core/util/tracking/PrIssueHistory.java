@@ -52,8 +52,11 @@ public final class PrIssueHistory {
     public static List<Finding> summarize(Collection<CodeAnalysisIssue> history) {
         var accepted = history.stream()
                 .filter(i -> i.getAnalysis() == null || i.getAnalysis().getStatus() != AnalysisStatus.PARTIAL)
+                .sorted(NEWEST.reversed())
                 .toList();
-        return AnchoredIssueIdentity.groupByIdentity(accepted, PrIssueHistory::keys)
+        // Lock in explicit tracking first. Text and line aliases cannot join findings that coexisted.
+        var chains = AnchoredIssueIdentity.groupByIdentity(accepted, PrIssueHistory::trackingKeys);
+        return AnchoredIssueIdentity.link(chains, PrIssueHistory::keys, true)
                 .stream().map(Finding::from).toList();
     }
 
@@ -79,16 +82,26 @@ public final class PrIssueHistory {
         }
     }
 
-    private static List<String> keys(CodeAnalysisIssue issue) {
+    private static String scope(CodeAnalysisIssue issue) {
         CodeAnalysis analysis = issue.getAnalysis();
         Long project = analysis == null || analysis.getProject() == null ? null : analysis.getProject().getId();
         Long pr = analysis == null ? null : analysis.getPrNumber();
-        String prefix = project + ":" + pr + ":" + issue.getAnchorSide() + ":";
+        return project + ":" + pr + ":" + issue.getAnchorSide() + ":";
+    }
+
+    private static List<String> trackingKeys(CodeAnalysisIssue issue) {
+        String prefix = scope(issue);
+        List<String> keys = new ArrayList<>(2);
+        if (issue.getId() != null) keys.add(prefix + "id:" + issue.getId());
+        if (issue.getTrackedFromIssueId() != null) keys.add(prefix + "id:" + issue.getTrackedFromIssueId());
+        return keys;
+    }
+
+    private static List<String> keys(CodeAnalysisIssue issue) {
+        String prefix = scope(issue);
         List<String> keys = new ArrayList<>();
         String path = AnchoredIssueIdentity.normalizeRepositoryPath(issue.getFilePath());
         if (path == null) return keys;
-        if (issue.getId() != null) keys.add(prefix + "id:" + issue.getId());
-        if (issue.getTrackedFromIssueId() != null) keys.add(prefix + "id:" + issue.getTrackedFromIssueId());
         String fingerprint = issue.getContentFingerprint() != null
                 ? issue.getContentFingerprint() : issue.getIssueFingerprint();
         String anchor = AnchoredIssueIdentity.forFingerprint(issue, fingerprint);

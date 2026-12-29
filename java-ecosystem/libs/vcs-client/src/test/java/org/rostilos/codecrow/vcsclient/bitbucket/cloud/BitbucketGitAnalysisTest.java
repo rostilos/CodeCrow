@@ -178,6 +178,39 @@ class BitbucketGitAnalysisTest {
     }
 
     @Test
+    void shallowShortcutMustNotHideTheNewerCommonAncestor() throws Exception {
+        String common = target;
+        String left = common, right = common;
+        String tree = git("rev-parse", common + "^{tree}");
+        for (int i = 0; i < 40; i++) {
+            left = git("commit-tree", tree, "-p", left, "-m", "left " + i);
+            right = git("commit-tree", tree, "-p", right, "-m", "right " + i);
+        }
+        // Both tips have a short path to root and a hidden path to common.
+        String base = git("commit-tree", tree, "-p", left, "-p", root, "-m", "base");
+        String tip = git("commit-tree", git("rev-parse", root + "^{tree}"), "-p", right, "-p", root, "-m", "tip");
+        git("branch", "base-tip", base);
+        git("branch", "head-tip", tip);
+        try (var scope = new BitbucketCloudClient.GitScope()) {
+            var client = client(scope);
+            assertThat(client.getMergeBase("ws", "repo", base, tip)).isEqualTo(common);
+            assertThat(client.getCommitRangeDiff("ws", "repo", base, tip)).contains("-destination only");
+            assertThat(fetches).hasSize(2);
+            assertThat(api).isEmpty();
+        }
+    }
+
+    @Test
+    void fastForwardWithoutABaselineRetainsTheCooldownInsteadOfOnlyTheLastCommit() {
+        try (var scope = new BitbucketCloudClient.GitScope()) {
+            var client = client(scope);
+            assertThatThrownBy(() -> client.getMergedPullRequestDiff("ws", "repo", 42L, null, head))
+                    .isInstanceOf(VcsRateLimitException.class);
+            assertThat(api).containsExactly("/2.0/repositories/ws/repo/pullrequests/42/diff");
+        }
+    }
+
+    @Test
     void fastForwardDuringCooldownUsesTheLocalBranchRangeWithoutASecondHttpRequest() throws Exception {
         try (var scope = new BitbucketCloudClient.GitScope()) {
             var client = client(scope);

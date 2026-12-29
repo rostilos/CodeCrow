@@ -84,15 +84,28 @@ final class BitbucketGitRepository implements AutoCloseable {
         if (bases.containsKey(key)) return bases.get(key);
         String ancestor;
         try {
-            ancestor = run("merge-base", base, head).strip();
+            ancestor = verifiedMergeBase(base, head);
         } catch (IOException shallow) {
             if (!Files.exists(checkout.resolve(".git/shallow")) || Thread.currentThread().isInterrupted() || !deepened.add(key)) throw shallow;
             fetch(MAX_DEPTH, base, head);
-            ancestor = run("merge-base", base, head).strip();
+            ancestor = verifiedMergeBase(base, head);
         }
-        if (!isCommit(ancestor)) throw new IOException("No Git merge base for Bitbucket comparison");
         commits.add(ancestor);
         bases.put(key, ancestor);
+        return ancestor;
+    }
+
+    private String verifiedMergeBase(String base, String head) throws IOException {
+        String ancestor = run("merge-base", base, head).strip();
+        if (!isCommit(ancestor)) throw new IOException("No Git merge base for Bitbucket comparison");
+        Path shallow = checkout.resolve(".git/shallow");
+        if (!ancestor.equals(base) && !ancestor.equals(head) && Files.exists(shallow)) {
+            // A truncated side path can conceal a newer common ancestor, even on exit 0.
+            var boundaries = new HashSet<>(Files.readAllLines(shallow));
+            if (run("rev-list", base, head, "^" + ancestor, "--").lines().anyMatch(boundaries::contains)) {
+                throw new IOException("Incomplete ancestry for Bitbucket comparison");
+            }
+        }
         return ancestor;
     }
 

@@ -429,6 +429,47 @@ class BranchIssueMappingServiceTest {
     }
 
     @Test
+    void trackedRefreshCannotTakeAnotherActiveRowsFingerprint() throws Exception {
+        var branch = branch(1L);
+        var old = anchoredIssue(10L, "a.java", "Old", "hash1");
+        var other = anchoredIssue(11L, "a.java", "New", "hash2");
+        var update = anchoredIssue(12L, "a.java", "New", "hash2");
+        update.setTrackedFromIssueId(old.getId());
+        var first = new CodeAnalysis(); first.setPrNumber(42L); first.setPrVersion(1); setId(first, 1L); first.addIssue(old);
+        var last = new CodeAnalysis(); last.setPrNumber(42L); last.setPrVersion(2); setId(last, 2L); last.addIssue(update);
+        var original = BranchIssue.fromCodeAnalysisIssue(old, branch);
+        var owner = BranchIssue.fromCodeAnalysisIssue(other, branch);
+        when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(original, owner));
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumber(1L, 42L)).thenReturn(List.of(update, old));
+        var files = Set.of("a.java");
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), 42L);
+        verify(branchIssueRepository, never()).saveAndFlush(any());
+        assertThat(original.getContentFingerprint()).isNotEqualTo(owner.getContentFingerprint());
+        assertThat(original.getOriginIssue()).isSameAs(old);
+    }
+
+    @Test
+    void replayOfOldOriginCannotOverwriteNewSeverity() throws Exception {
+        var branch = branch(1L);
+        var old = anchoredIssue(10L, "a.java", "Issue", "hash");
+        old.setSeverity(IssueSeverity.LOW);
+        var latest = anchoredIssue(12L, "a.java", "Issue", "hash");
+        var first = new CodeAnalysis(); first.setPrNumber(42L); setId(first, 1L); first.addIssue(old);
+        var last = new CodeAnalysis(); last.setPrNumber(43L); setId(last, 2L); last.addIssue(latest);
+        first.setPrVersion(3);
+        last.setPrVersion(1);
+        var existing = BranchIssue.fromCodeAnalysisIssue(old, branch);
+        when(branchIssueRepository.findByBranchId(1L)).thenReturn(List.of(existing));
+        var prs = Set.of(42L, 43L);
+        when(codeAnalysisIssueRepository.findByProjectIdAndPrNumberIn(1L, prs)).thenReturn(List.of(latest, old));
+        var files = Set.of("a.java");
+        service.mapCodeAnalysisIssuesToBranch(files, files, branch, project(1L), prs);
+        assertThat(existing.getOriginIssue()).isSameAs(latest);
+        assertThat(existing.getSeverity()).isEqualTo(IssueSeverity.HIGH);
+        verify(branchIssueRepository).saveAndFlush(existing);
+    }
+
+    @Test
     void renamedFindingMatchesTheCurrentBranchLineAcrossPrs() throws Exception {
         var old = anchoredIssue(10L, "a.java", "Order value", "hash");
         var latest = anchoredIssue(12L, "a.java", "Missing quantity", null);

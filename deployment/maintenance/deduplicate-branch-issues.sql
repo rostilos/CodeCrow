@@ -15,7 +15,9 @@ BEGIN;
 
 CREATE TEMP TABLE duplicate_branch_issues ON COMMIT DROP AS
 WITH RECURSIVE source AS (
-    SELECT i.id, i.branch_id, b.project_id, i.anchor_side, i.is_resolved,
+    SELECT i.id, i.branch_id, b.project_id, i.anchor_side, i.is_resolved, i.updated_at, i.resolved_by,
+           CASE WHEN i.is_resolved THEN coalesce(i.resolved_at,
+                    CASE WHEN i.resolved_by = 'manual' THEN i.updated_at END) END AS decision_at,
            i.origin_issue_id, coalesce(a.pr_number, i.origin_pr_number) AS pr,
            a.pr_version, a.id AS analysis_id, coalesce(a.created_at, i.created_at) AS detected,
            regexp_replace(replace(trim(i.file_path), chr(92), '/'), '^([.]/|/)+', '') AS path,
@@ -61,14 +63,12 @@ WITH RECURSIVE source AS (
     SELECT id, 'snippet', jsonb_build_array(title, line_number, code_snippet)::text
     FROM source WHERE path <> '' AND title <> '' AND nullif(line_hash, '') IS NULL AND trim(code_snippet) <> ''
 ), aliases AS (
-    -- Close only duplicate versions within a PR. A later PR can introduce a genuine recurrence.
+    -- First collapse versions within a PR. With no PR only the same origin can join closed rows.
     SELECT s.id, min(s.id) OVER (
-        PARTITION BY s.branch_id, s.anchor_side, s.path, k.kind, k.identity, lifecycle
+        PARTITION BY s.branch_id, s.anchor_side, s.path, s.pr, k.kind, k.identity
     ) AS peer
     FROM identities k JOIN source s USING (id)
-    CROSS JOIN LATERAL (VALUES ('pr-' || s.pr), (CASE WHEN NOT s.is_resolved THEN 'open' END),
-                              (CASE WHEN k.kind = 'origin' THEN 'same-origin' END)) scope(lifecycle)
-    WHERE lifecycle IS NOT NULL
+    WHERE s.pr IS NOT NULL OR k.kind = 'origin'
 ), edges AS (
     SELECT id, peer FROM aliases WHERE id <> peer
     UNION SELECT peer, id FROM aliases WHERE id <> peer
@@ -76,24 +76,60 @@ WITH RECURSIVE source AS (
     SELECT id, peer FROM edges
     UNION
     SELECT c.id, e.peer FROM connected c JOIN edges e ON e.id = c.peer
-), grouped AS (
-    SELECT s.*, component,
-           max(detected) OVER (PARTITION BY component, pr) AS last_review
-    FROM source s JOIN (SELECT id, min(peer) AS component FROM connected GROUP BY id) g USING (id)
+), detections AS (
+    -- The newest detection and the last recorded branch resolution can live on different rows.
+    SELECT s.id, s.branch_id,
+           first_value(s.id) OVER (PARTITION BY coalesce(g.component, s.id)
+               ORDER BY s.pr_version DESC NULLS LAST, s.detected DESC, s.analysis_id DESC NULLS LAST,
+                        s.origin_issue_id DESC NULLS LAST, s.id DESC) AS latest,
+           first_value(s.id) OVER (PARTITION BY coalesce(g.component, s.id)
+               ORDER BY s.decision_at DESC NULLS LAST, (s.resolved_by = 'manual') DESC NULLS LAST,
+                        s.updated_at DESC, s.id DESC) AS resolution
+    FROM source s LEFT JOIN (SELECT id, min(peer) AS component FROM connected GROUP BY id) g USING (id)
+), versions AS (
+    -- A remap updates updated_at too. It cannot supersede a recorded manual resolution.
+    -- An older automatic closure cannot close a more recently updated open detection.
+    SELECT v.id, v.branch_id, v.latest,
+           CASE WHEN d.decision_at IS NOT NULL AND
+                    (s.is_resolved OR d.resolved_by = 'manual' OR d.decision_at >= s.updated_at)
+                THEN d.id ELSE s.id END AS decision
+    FROM detections v JOIN source s ON s.id = v.latest JOIN source d ON d.id = v.resolution
+), open_aliases AS (
+    -- Only surviving open rows participate. An obsolete open copy cannot bridge a closure and a recurrence.
+    SELECT s.id, min(s.id) OVER (
+        PARTITION BY s.branch_id, s.anchor_side, s.path, k.kind, k.identity
+    ) AS peer
+    FROM versions v JOIN source s ON s.id = v.id
+    JOIN source d ON d.id = v.decision JOIN identities k ON k.id = v.id
+    WHERE v.id = v.latest AND NOT d.is_resolved
+), open_edges AS (
+    SELECT id, peer FROM open_aliases WHERE id <> peer
+    UNION SELECT peer, id FROM open_aliases WHERE id <> peer
+), open_connected(id, peer) AS (
+    SELECT id, peer FROM open_edges
+    UNION
+    SELECT c.id, e.peer FROM open_connected c JOIN open_edges e ON e.id = c.peer
+), keepers AS (
+    SELECT s.id, first_value(s.id) OVER (PARTITION BY g.component ORDER BY
+           s.detected DESC, s.analysis_id DESC NULLS LAST, s.origin_issue_id DESC NULLS LAST, s.id DESC) AS keeper
+    FROM source s JOIN (SELECT id, min(peer) AS component FROM open_connected GROUP BY id) g USING (id)
 ), ranked AS (
-    -- Branch insertion order can be the reverse of review order during a merge.
-    SELECT id, branch_id, first_value(id) OVER (
-        PARTITION BY component ORDER BY last_review DESC, pr_version DESC NULLS LAST,
-        detected DESC, analysis_id DESC NULLS LAST, origin_issue_id DESC NULLS LAST, id DESC
-    ) AS keeper
-    FROM grouped
+    SELECT v.id, v.branch_id, coalesce(k.keeper, v.latest) AS keeper, v.decision
+    FROM versions v LEFT JOIN keepers k ON k.id = v.latest
 )
-SELECT id, branch_id, keeper FROM ranked WHERE id <> keeper;
+SELECT id, branch_id, keeper, decision FROM ranked WHERE id <> keeper;
 
 SELECT branch_id, count(DISTINCT keeper) AS duplicate_groups, count(*) AS rows_to_remove
 FROM duplicate_branch_issues GROUP BY branch_id ORDER BY branch_id;
 
 \if :apply
+    UPDATE branch_issue kept SET is_resolved = true, resolved_at = d.resolved_at,
+           resolved_by = d.resolved_by, resolved_description = d.resolved_description,
+           resolved_in_pr_number = d.resolved_in_pr_number, resolved_in_commit_hash = d.resolved_in_commit_hash,
+           content_fingerprint = NULL, row_version = kept.row_version + 1, updated_at = now()
+    FROM duplicate_branch_issues plan JOIN branch_issue d ON d.id = plan.decision AND d.branch_id = plan.branch_id
+    WHERE kept.id = plan.keeper AND kept.branch_id = plan.branch_id AND d.is_resolved AND d.id = plan.id;
+
     -- Some older installations have a self-reference with ON DELETE CASCADE.
     SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'branch_issue'::regclass
         AND attname = 'consolidated_into_issue_id' AND NOT attisdropped) AS has_consolidation \gset
